@@ -1,13 +1,15 @@
 const express = require("express");
 const crypto = require("crypto");
+const http = require("http");
 const app = express();
 const PORT = process.env.PORT || 3000;
 
 const DEFAULT_ADDON = (process.env.DEFAULT_ADDON || "").trim();
 const DEFAULT_NEEDLE = "IT|";
-const MAX_SKIP_PAGES = 40;
 const STREAM_CONCURRENCY = 2;
 const CACHE_TTL_MS = 60 * 60 * 1000; // 1 ora
+const CONSECUTIVE_EMPTY_LIMIT = 3;
+const CONSECUTIVE_DUP_LIMIT = 3;
 
 const cacheStore = new Map();
 
@@ -32,7 +34,8 @@ function b64EncodeJson(obj) {
 
 function b64DecodeJson(str) {
   try {
-    const norm = String(str || "").replace(/-/g, "+").replace(/_/g, "/");
+    const clean = String(str || "").trim().replace(/\.json$/i, "");
+    const norm = clean.replace(/-/g, "+").replace(/_/g, "/");
     const pad = norm + "=".repeat((4 - (norm.length % 4)) % 4);
     return JSON.parse(Buffer.from(pad, "base64").toString("utf8"));
   } catch {
@@ -50,22 +53,15 @@ function buildAddonId(addonUrl, needle) {
   return `org.render.stremio.itlive.${digest}`;
 }
 
-async function fetchJson(url, timeoutMs = 12000) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, {
-      signal: ctrl.signal,
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Stremio-M3U8-Bridge)",
-        Accept: "application/json, text/plain, */*"
-      }
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
-  } finally {
-    clearTimeout(timer);
-  }
+async function fetchJson(url) {
+  const res = await fetch(url, {
+    headers: {
+      "User-Agent": "Mozilla/5.0 (Stremio-M3U8-Bridge)",
+      Accept: "application/json, text/plain, */*"
+    }
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return await res.json();
 }
 
 function supportsSkipExtra(cat) {
@@ -90,7 +86,7 @@ function getSkipStep(cat) {
 
 function matchesFilter(meta, cat, needle) {
   if (!needle) return true;
-  const q = needle.toLowerCase();
+  const q = needle.toLowerCase().replace(/\s*\|\s*/g, "|");
   const parts = [
     cat?.name,
     cat?.id,
@@ -101,8 +97,8 @@ function matchesFilter(meta, cat, needle) {
     ...(Array.isArray(meta?.genres) ? meta.genres : [])
   ]
     .filter(Boolean)
-    .map(String);
-  return parts.some((s) => s.toLowerCase().includes(q));
+    .map((s) => String(s).toLowerCase().replace(/\s*\|\s*/g, "|"));
+  return parts.some((s) => s.includes(q));
 }
 
 function isLiveCatalog(cat, onlyLive) {
@@ -164,7 +160,11 @@ async function fetchAllCatalogMetas(baseUrl, cat, debugInfo) {
   const canSkip = supportsSkipExtra(cat);
   const step = getSkipStep(cat);
 
-  for (let page = 0; page < MAX_SKIP_PAGES; page++) {
+  let consecutiveEmpty = 0;
+  let consecutiveDup = 0;
+  let page = 0;
+
+  while (true) {
     const skip = page * step;
     const encodedType = encodeURIComponent(cat.type);
     const encodedId = encodeURIComponent(cat.id);
@@ -188,17 +188,29 @@ async function fetchAllCatalogMetas(baseUrl, cat, debugInfo) {
     }
 
     const metas = Array.isArray(data?.metas) ? data.metas : [];
-    if (!metas.length) break;
+    if (!metas.length) {
+      consecutiveEmpty += 1;
+      if (consecutiveEmpty >= CONSECUTIVE_EMPTY_LIMIT) break;
+      page += 1;
+      continue;
+    }
+    consecutiveEmpty = 0;
 
     const sig = `${metas.length}:${metas[0]?.id || ""}:${metas[metas.length - 1]?.id || ""}`;
-    if (page > 0 && seenPageSignatures.has(sig)) break;
+    if (page > 0 && seenPageSignatures.has(sig)) {
+      consecutiveDup += 1;
+      if (consecutiveDup >= CONSECUTIVE_DUP_LIMIT) break;
+      page += 1;
+      continue;
+    }
+    consecutiveDup = 0;
     seenPageSignatures.add(sig);
 
     all.push(...metas);
     if (debugInfo) debugInfo.pagesFetched += 1;
 
-    if (!canSkip && metas.length < 20) break;
-    if (metas.length < 5) break;
+    if (!canSkip && page === 0) break;
+    page += 1;
   }
 
   return all;
@@ -222,6 +234,14 @@ async function mapLimit(items, limit, worker) {
   );
   await Promise.all(workers);
   return results;
+}
+
+function makeShortId(name, url) {
+  const compact = b64EncodeJson({
+    n: String(name || ""),
+    u: String(url || "")
+  });
+  return `itlive:${compact}`;
 }
 
 async function scanAddonFresh({ addonUrl, needle, onlyLive }) {
@@ -271,9 +291,9 @@ async function scanAddonFresh({ addonUrl, needle, onlyLive }) {
       debug.decodedDirectly += 1;
       const name = direct.name || meta.name || meta.id;
       const logo = direct.logo || meta.poster || "";
-      const group = direct.group || cat.name || needle || "TV";
+      const group = String(direct.group || cat.name || needle || "TV").trim();
       return {
-        id: `itlive:${b64EncodeJson({ name, url: direct.url, logo, group })}`,
+        id: makeShortId(name, direct.url),
         name,
         logo,
         group,
@@ -295,10 +315,10 @@ async function scanAddonFresh({ addonUrl, needle, onlyLive }) {
         : null;
       const name = meta.name || meta.id;
       const logo = meta.poster || "";
-      const group = matchedGenre || cat.name || needle || "TV";
+      const group = String(matchedGenre || cat.name || needle || "TV").trim();
 
       return {
-        id: `itlive:${b64EncodeJson({ name, url, logo, group })}`,
+        id: makeShortId(name, url),
         name,
         logo,
         group,
@@ -413,7 +433,7 @@ function resolveAddonParams(req) {
   return { addonUrl, needle, onlyLive };
 }
 
-function buildManifest(req, addonUrl, needle) {
+function buildManifest(addonUrl, needle) {
   const id = buildAddonId(addonUrl, needle);
   const label = needle || "ALL";
   return {
@@ -442,11 +462,6 @@ function buildManifest(req, addonUrl, needle) {
     }
   };
 }
-
-app.use((req, _res, next) => {
-  req.setTimeout(120000);
-  next();
-});
 
 app.get("/health", (_req, res) => res.status(200).send("ok"));
 
@@ -580,7 +595,7 @@ app.get("/", (_req, res) => {
       }
       const u = buildUrls();
       genBtn.disabled = true;
-      status.textContent = "Verifica manifest e prima scansione in corso...";
+      status.textContent = "Verifica manifest in corso...";
       try {
         const res = await fetch(u.manifestUrl);
         if (!res.ok) throw new Error("HTTP " + res.status);
@@ -621,10 +636,23 @@ app.get("/", (_req, res) => {
 
 app.get("/manifest.json", (req, res) => {
   const { addonUrl, needle } = resolveAddonParams(req);
-  res.json(buildManifest(req, addonUrl, needle));
+  res.json(buildManifest(addonUrl, needle));
 });
 
-app.get("/catalog/tv/cnc_it_live.json", async (req, res) => {
+function parseExtraString(extraStr) {
+  const out = { genre: "", search: "", skip: 0 };
+  if (!extraStr) return out;
+  const decoded = decodeURIComponent(extraStr);
+  const parts = decoded.split("&");
+  for (const part of parts) {
+    if (part.startsWith("genre=")) out.genre = part.slice(6).trim();
+    else if (part.startsWith("search=")) out.search = part.slice(7).trim().toLowerCase();
+    else if (part.startsWith("skip=")) out.skip = Number(part.slice(5)) || 0;
+  }
+  return out;
+}
+
+async function handleCatalog(req, res, extraRaw = "") {
   const { addonUrl, needle, onlyLive } = resolveAddonParams(req);
   if (!addonUrl) return res.json({ metas: [] });
 
@@ -633,14 +661,15 @@ app.get("/catalog/tv/cnc_it_live.json", async (req, res) => {
     const groups = [...new Set(cached.channels.map((c) => c.group).filter(Boolean))].sort();
     let list = cached.channels;
 
-    const genre = req.query.genre;
-    const search = String(req.query.search || "").trim().toLowerCase();
-    const skip = Number(req.query.skip || 0) || 0;
+    const parsed = parseExtraString(extraRaw);
+    const genre = String(req.query.genre || parsed.genre || "").trim();
+    const search = String(req.query.search || parsed.search || "").trim().toLowerCase();
+    const skip = Number(req.query.skip ?? parsed.skip ?? 0) || 0;
 
-    if (genre) list = list.filter((c) => c.group === genre);
+    if (genre) list = list.filter((c) => c.group.trim() === genre);
     if (search) list = list.filter((c) => c.name.toLowerCase().includes(search));
 
-    const metas = list.slice(skip, skip + 200).map((c) => ({
+    const metas = list.slice(skip).map((c) => ({
       id: c.id,
       type: "tv",
       name: c.name,
@@ -649,63 +678,38 @@ app.get("/catalog/tv/cnc_it_live.json", async (req, res) => {
       genres: c.group ? [c.group] : []
     }));
 
-    res.json({ metas, genres: groups });
+    return res.json({ metas, genres: groups });
   } catch (err) {
-    res.status(502).json({ metas: [], error: err.message });
+    return res.status(502).json({ metas: [], error: err.message });
   }
-});
+}
 
-app.get("/catalog/tv/cnc_it_live/:extra.json", async (req, res) => {
-  const { addonUrl, needle, onlyLive } = resolveAddonParams(req);
-  if (!addonUrl) return res.json({ metas: [] });
-
-  try {
-    const cached = await getCachedAddon({ addonUrl, needle, onlyLive });
-    let list = cached.channels;
-    const extra = decodeURIComponent(req.params.extra || "");
-
-    const genreMatch = extra.match(/(?:^|&)genre=([^&]+)/);
-    const searchMatch = extra.match(/(?:^|&)search=([^&]+)/);
-    const skipMatch = extra.match(/(?:^|&)skip=(\d+)/);
-
-    if (genreMatch) {
-      const g = genreMatch[1];
-      list = list.filter((c) => c.group === g);
-    }
-    if (searchMatch) {
-      const s = searchMatch[1].toLowerCase();
-      list = list.filter((c) => c.name.toLowerCase().includes(s));
-    }
-    const skip = skipMatch ? Number(skipMatch[1]) : 0;
-
-    const metas = list.slice(skip, skip + 200).map((c) => ({
-      id: c.id,
-      type: "tv",
-      name: c.name,
-      poster: c.logo || undefined,
-      posterShape: "landscape",
-      genres: c.group ? [c.group] : []
-    }));
-
-    res.json({ metas });
-  } catch (err) {
-    res.status(502).json({ metas: [], error: err.message });
-  }
-});
+app.get("/catalog/tv/cnc_it_live.json", (req, res) => handleCatalog(req, res, ""));
+app.get("/catalog/tv/cnc_it_live/:extra.json", (req, res) => handleCatalog(req, res, req.params.extra || ""));
 
 app.get("/stream/tv/:id.json", (req, res) => {
-  const id = decodeURIComponent(req.params.id || "");
-  if (!id.startsWith("itlive:")) return res.json({ streams: [] });
-  const payload = b64DecodeJson(id.slice(7));
-  if (!payload?.url) return res.json({ streams: [] });
+  let raw = req.params.id || "";
+  try { raw = decodeURIComponent(raw); } catch {}
+  if (!raw.startsWith("itlive:")) {
+    const match = req.originalUrl.match(/\/stream\/tv\/(itlive[^/?]+)/i);
+    if (match) {
+      try { raw = decodeURIComponent(match[1]); } catch { raw = match[1]; }
+    }
+  }
+  if (!raw.startsWith("itlive:")) return res.json({ streams: [] });
 
-  res.json({
+  const payload = b64DecodeJson(raw.slice(7));
+  const streamUrl = payload?.u || payload?.url;
+  if (!payload || typeof streamUrl !== "string" || !/^https?:\/\//i.test(streamUrl)) {
+    return res.json({ streams: [] });
+  }
+
+  return res.json({
     streams: [
       {
         name: "IT Live",
-        title: payload.name || "Stream",
-        url: payload.url,
-        behaviorHints: { notWebReady: true }
+        title: payload.n || payload.name || "Stream",
+        url: streamUrl
       }
     ]
   });
@@ -756,6 +760,11 @@ app.get("/playlist.m3u8", async (req, res) => {
   }
 });
 
-app.listen(PORT, () => {
+const server = http.createServer(app);
+server.requestTimeout = 0;
+server.headersTimeout = 0;
+server.keepAliveTimeout = 0;
+
+server.listen(PORT, () => {
   console.log(`Server listening on port ${PORT}`);
 });
