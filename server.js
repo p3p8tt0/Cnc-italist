@@ -7,13 +7,18 @@ const path = require("path");
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-const DEFAULT_ADDON = (process.env.DEFAULT_ADDON || "").trim();
+const CLOWN_ADDON_URL = (
+  process.env.CLOWN_ADDON_URL ||
+  process.env.DEFAULT_ADDON ||
+  ""
+).trim();
 const DEFAULT_NEEDLE = "IT|";
 const STREAM_CONCURRENCY = 4;
 const CACHE_TTL_MS = 60 * 60 * 1000; // 1 ora
 const CONSECUTIVE_EMPTY_LIMIT = 4;
 const CONSECUTIVE_DUP_LIMIT = 4;
-const LOOKUP_FILE = path.join("/tmp", "itlive_lookup.json");
+const SCAN_GENRES = process.env.SCAN_GENRES === "1";
+const LOOKUP_FILE = path.join("/tmp", "clown_itlive_lookup.json");
 
 const cacheStore = new Map();
 const fallbackLookup = new Map();
@@ -67,17 +72,17 @@ function shortHash(input) {
 }
 
 function buildAddonId(addonUrl, needle) {
-  const base = baseFromManifest(addonUrl) || "default";
+  const base = baseFromManifest(addonUrl) || "clown-iptv";
   const digest = crypto
     .createHash("sha1")
-    .update(`${base}|${needle || DEFAULT_NEEDLE}`)
+    .update(`clown|${base}|${needle || DEFAULT_NEEDLE}`)
     .digest("hex")
     .slice(0, 10);
-  return `org.render.stremio.itlive.${digest}`;
+  return `org.render.stremio.clownit.${digest}`;
 }
 
 function getCacheKey(addonUrl, needle, onlyLive) {
-  return `${baseFromManifest(addonUrl)}|${String(needle || "").toLowerCase()}|${onlyLive ? "1" : "0"}`;
+  return `clown|${baseFromManifest(addonUrl)}|${String(needle || DEFAULT_NEEDLE).toLowerCase()}|${onlyLive ? "1" : "0"}`;
 }
 
 async function fetchJson(url) {
@@ -126,33 +131,12 @@ function normalizePipe(v) {
     .trim();
 }
 
-function matchesFilter(meta, cat, needle) {
-  if (!needle) return true;
-  const q = normalizePipe(needle);
-  const parts = [
-    cat?.name,
-    cat?.id,
-    cat?.type,
-    meta?.name,
-    meta?.description,
-    meta?.group,
-    ...(Array.isArray(meta?.genres) ? meta.genres : [])
-  ]
-    .filter(Boolean)
-    .map(normalizePipe);
-  if (parts.some((s) => s.includes(q))) return true;
-
-  // Fallback per varianti italiane senza pipe esatta (es. "italia", "it ", "rai", "mediaset", "sky", "sport 24")
-  if (q === "it|" || q === "it") {
-    const text = parts.join(" ");
-    return (
-      text.includes("it|") ||
-      text.includes("italia") ||
-      text.includes("italy") ||
-      /\bit\b/.test(text)
-    );
-  }
-  return false;
+// Filtro stretto: solo sul nome del canale, deve contenere IT| (o il needle normalizzato)
+function matchesFilter(meta, _cat, needle) {
+  const name = normalizePipe(meta?.name);
+  if (!name) return false;
+  const q = normalizePipe(needle || DEFAULT_NEEDLE);
+  return name.includes(q);
 }
 
 function isLiveCatalog(cat, onlyLive) {
@@ -160,9 +144,7 @@ function isLiveCatalog(cat, onlyLive) {
   const t = String(cat?.type || "").toLowerCase();
   const id = String(cat?.id || "").toLowerCase();
   const name = String(cat?.name || "").toLowerCase();
-  if (["tv", "channel", "channels", "live", "iptv", "series", "movie"].includes(t) && ["tv", "channel", "channels", "live", "iptv"].includes(t)) {
-    return true;
-  }
+  if (["tv", "channel", "channels", "live", "iptv"].includes(t)) return true;
   if (id.includes("tv") || id.includes("live") || id.includes("channel") || id.includes("sport")) return true;
   if (name.includes("tv") || name.includes("live") || name.includes("canali") || name.includes("sport")) return true;
   return false;
@@ -207,7 +189,7 @@ function extractStreamUrls(streamData) {
     if (!u || seen.has(u)) continue;
     seen.add(u);
     out.push({
-      name: s?.name || "IT Live",
+      name: s?.name || "Clown IT",
       title: s?.title || s?.description || "Stream",
       url: u,
       behaviorHints: s?.behaviorHints
@@ -273,7 +255,7 @@ async function fetchPaginatedPath(baseUrl, pathPrefix, canSkip, step, debugInfo,
   return all;
 }
 
-async function fetchAllCatalogMetas(baseUrl, cat, needle, debugInfo) {
+async function fetchAllCatalogMetas(baseUrl, cat, debugInfo) {
   const encodedType = encodeURIComponent(cat.type);
   const encodedId = encodeURIComponent(cat.id);
   const basePath = `/catalog/${encodedType}/${encodedId}`;
@@ -308,19 +290,20 @@ async function fetchAllCatalogMetas(baseUrl, cat, needle, debugInfo) {
   );
   mergeMetas(rawMetas);
 
-  // Scansiona TUTTE le opzioni genre dichiarate nel catalogo (non solo quelle con "it" nel nome, così non perdi sezioni Sport/Eventi)
-  const genreOptions = getGenreOptions(cat);
-  for (const genre of genreOptions) {
-    const genrePath = `${basePath}/genre=${encodeURIComponent(genre)}`;
-    const genreMetas = await fetchPaginatedPath(
-      baseUrl,
-      genrePath,
-      canSkip,
-      step,
-      debugInfo,
-      `${cat.type}/${cat.id} [genre=${genre}]`
-    );
-    mergeMetas(genreMetas, genre);
+  if (SCAN_GENRES) {
+    const genreOptions = getGenreOptions(cat);
+    for (const genre of genreOptions) {
+      const genrePath = `${basePath}/genre=${encodeURIComponent(genre)}`;
+      const genreMetas = await fetchPaginatedPath(
+        baseUrl,
+        genrePath,
+        canSkip,
+        step,
+        debugInfo,
+        `${cat.type}/${cat.id} [genre=${genre}]`
+      );
+      mergeMetas(genreMetas, genre);
+    }
   }
 
   return [...byId.values()];
@@ -359,14 +342,21 @@ function compareChannelsDeterministic(a, b) {
 }
 
 async function scanAddonFresh({ addonUrl, needle, onlyLive, cacheKey }) {
-  const baseUrl = baseFromManifest(new URL(addonUrl).toString());
+  const targetUrl = CLOWN_ADDON_URL || addonUrl;
+  if (!targetUrl) {
+    throw new Error("CLOWN_ADDON_URL / DEFAULT_ADDON non configurato");
+  }
+
+  const baseUrl = baseFromManifest(new URL(targetUrl).toString());
   const manifest = await fetchJson(`${baseUrl}/manifest.json`);
   const allCatalogs = Array.isArray(manifest?.catalogs) ? manifest.catalogs : [];
   const catalogs = allCatalogs.filter((c) => isLiveCatalog(c, onlyLive));
 
   const debug = {
+    source: "Clown IPTV",
     baseUrl,
     manifestName: manifest?.name || "",
+    scanGenres: SCAN_GENRES,
     totalCatalogs: allCatalogs.length,
     selectedCatalogs: catalogs.map((c) => ({ id: c.id, type: c.type, name: c.name })),
     pagesFetched: 0,
@@ -382,7 +372,7 @@ async function scanAddonFresh({ addonUrl, needle, onlyLive, cacheKey }) {
   const candidatesById = new Map();
 
   for (const cat of catalogs) {
-    const metas = await fetchAllCatalogMetas(baseUrl, cat, needle, debug);
+    const metas = await fetchAllCatalogMetas(baseUrl, cat, debug);
     debug.totalMetasRead += metas.length;
 
     for (const meta of metas) {
@@ -406,7 +396,7 @@ async function scanAddonFresh({ addonUrl, needle, onlyLive, cacheKey }) {
   const entries = await mapLimit(candidates, STREAM_CONCURRENCY, async ({ cat, meta }) => {
     let name = meta.name || meta.id;
     let logo = meta.poster || "";
-    let group = String(cat.name || needle || "TV").trim();
+    let group = String(cat.name || needle || "IT|").trim();
     let streams = [];
 
     const direct = decodeChannelFromId(meta.id);
@@ -415,7 +405,7 @@ async function scanAddonFresh({ addonUrl, needle, onlyLive, cacheKey }) {
       name = direct.name || name;
       logo = direct.logo || logo;
       group = String(direct.group || group).trim();
-      streams = [{ name: "IT Live", title: name, url: direct.url }];
+      streams = [{ name: "Clown IT", title: name, url: direct.url }];
     } else {
       const streamUrl = `${baseUrl}/stream/${encodeURIComponent(cat.type)}/${encodeURIComponent(meta.id)}.json`;
       try {
@@ -425,10 +415,6 @@ async function scanAddonFresh({ addonUrl, needle, onlyLive, cacheKey }) {
           debug.skippedNoUrl += 1;
           return null;
         }
-        const matchedGenre = Array.isArray(meta?.genres)
-          ? meta.genres.find((g) => normalizePipe(g).includes(normalizePipe(needle)))
-          : null;
-        group = String(matchedGenre || group).trim();
       } catch (err) {
         debug.streamErrors.push({
           id: meta.id,
@@ -443,7 +429,7 @@ async function scanAddonFresh({ addonUrl, needle, onlyLive, cacheKey }) {
     const hashKey = shortHash(`${baseUrl}|${cat.type}|${meta.id}|${primaryUrl}`);
     const record = {
       hashKey,
-      id: `itlive:${hashKey}`,
+      id: `clownit:${hashKey}`,
       name,
       logo,
       group,
@@ -460,24 +446,24 @@ async function scanAddonFresh({ addonUrl, needle, onlyLive, cacheKey }) {
     return record;
   });
 
-  // Deduplica finale per URL + nome normalizzato per evitare doppioni identici tra skip e genre
-  const finalByUrl = new Map();
+  const finalByKey = new Map();
   for (const ch of entries.filter(Boolean)) {
     const k = `${ch.url}|${normalizePipe(ch.name)}`;
-    if (!finalByUrl.has(k)) finalByUrl.set(k, ch);
+    if (!finalByKey.has(k)) finalByKey.set(k, ch);
   }
 
-  const channels = [...finalByUrl.values()].sort(compareChannelsDeterministic);
+  const channels = [...finalByKey.values()].sort(compareChannelsDeterministic);
 
   console.log(
-    `[cache-refresh] key=${cacheKey} pages=${debug.pagesFetched} deduped=${debug.dedupedMetasCount} matched=${debug.matchedCount} channels=${channels.length} errors=${debug.streamErrors.length}`
+    `[clown-cache-refresh] key=${cacheKey} pages=${debug.pagesFetched} deduped=${debug.dedupedMetasCount} matched=${debug.matchedCount} channels=${channels.length} errors=${debug.streamErrors.length}`
   );
 
   return { channels, lookup: localLookup, debug };
 }
 
 async function getCachedAddon({ addonUrl, needle, onlyLive, forceRefresh = false }) {
-  const key = getCacheKey(addonUrl, needle, onlyLive);
+  const targetUrl = CLOWN_ADDON_URL || addonUrl;
+  const key = getCacheKey(targetUrl, needle, onlyLive);
   const now = Date.now();
   const entry = cacheStore.get(key);
 
@@ -487,7 +473,7 @@ async function getCachedAddon({ addonUrl, needle, onlyLive, forceRefresh = false
 
   if (!forceRefresh && entry && entry.channels) {
     if (!entry.promise) {
-      entry.promise = scanAddonFresh({ addonUrl, needle, onlyLive, cacheKey: key })
+      entry.promise = scanAddonFresh({ addonUrl: targetUrl, needle, onlyLive, cacheKey: key })
         .then((res) => {
           cacheStore.set(key, {
             updatedAt: Date.now(),
@@ -512,7 +498,7 @@ async function getCachedAddon({ addonUrl, needle, onlyLive, forceRefresh = false
     if (after?.channels) return { ...after, cacheKey: key, fromCache: true };
   }
 
-  const promise = scanAddonFresh({ addonUrl, needle, onlyLive, cacheKey: key });
+  const promise = scanAddonFresh({ addonUrl: targetUrl, needle, onlyLive, cacheKey: key });
   cacheStore.set(key, { ...(entry || {}), promise });
 
   try {
@@ -536,7 +522,7 @@ async function getCachedAddon({ addonUrl, needle, onlyLive, forceRefresh = false
 setInterval(() => {
   for (const [key, entry] of cacheStore.entries()) {
     if (!entry?.debug?.baseUrl || entry.promise) continue;
-    const [, needle, liveFlag] = key.split("|");
+    const [, , needle, liveFlag] = key.split("|");
     const addonUrl = `${entry.debug.baseUrl}/manifest.json`;
     entry.promise = scanAddonFresh({
       addonUrl,
@@ -562,28 +548,28 @@ setInterval(() => {
 }, CACHE_TTL_MS);
 
 function resolveAddonParams(req) {
-  const addonUrl = String(req.query.addon || DEFAULT_ADDON || "").trim();
-  const needle = String(req.query.q ?? DEFAULT_NEEDLE).trim();
+  const addonUrl = CLOWN_ADDON_URL || String(req.query.addon || "").trim();
+  const needle = String(req.query.q ?? DEFAULT_NEEDLE).trim() || DEFAULT_NEEDLE;
   const onlyLive = req.query.onlyLive !== "0";
   return { addonUrl, needle, onlyLive };
 }
 
 function buildManifest(addonUrl, needle) {
   const id = buildAddonId(addonUrl, needle);
-  const label = needle || "ALL";
+  const label = needle || DEFAULT_NEEDLE;
   return {
     id,
     version: "1.0.0",
-    name: `IT Live Bridge (${label})`,
-    description: "Addon Stremio con meta + stream, lookup persistente e export M3U8.",
+    name: `Clown IPTV (${label})`,
+    description: "Addon Stremio dedicato esclusivamente a Clown IPTV con filtro stretto sul nome.",
     resources: ["catalog", "meta", "stream"],
     types: ["tv"],
-    idPrefixes: ["itlive:"],
+    idPrefixes: ["clownit:"],
     catalogs: [
       {
         type: "tv",
-        id: "cnc_it_live",
-        name: `Canali ${label}`,
+        id: "clown_it_live",
+        name: `Clown ${label}`,
         extra: [
           { name: "genre", isRequired: false },
           { name: "search", isRequired: false },
@@ -593,7 +579,7 @@ function buildManifest(addonUrl, needle) {
     ],
     behaviorHints: {
       configurable: true,
-      configurationRequired: !DEFAULT_ADDON && !addonUrl
+      configurationRequired: !CLOWN_ADDON_URL && !addonUrl
     }
   };
 }
@@ -602,7 +588,7 @@ function findRecordByIdParam(rawParam) {
   let raw = rawParam || "";
   try { raw = decodeURIComponent(raw); } catch {}
   raw = raw.replace(/\.json$/i, "");
-  const key = raw.startsWith("itlive:") ? raw.slice(7) : raw;
+  const key = raw.startsWith("clownit:") ? raw.slice(8) : raw;
 
   for (const entry of cacheStore.values()) {
     if (entry?.lookup?.has(key)) return entry.lookup.get(key);
@@ -618,7 +604,7 @@ app.get("/", (_req, res) => {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Stremio IT Live Addon + M3U8</title>
+  <title>Clown IPTV Stremio Addon + M3U8</title>
   <style>
     :root { color-scheme: dark; }
     body {
@@ -665,12 +651,12 @@ app.get("/", (_req, res) => {
 </head>
 <body>
   <main class="card">
-    <h1>Stremio IT Live Addon + M3U8</h1>
-    <p>Incolla il <code>manifest.json</code> sorgente, genera il link manifest per Stremio (con cache oraria) oppure scarica la playlist <code>.m3u8</code>.</p>
+    <h1>Clown IPTV Stremio Addon + M3U8</h1>
+    <p>Sorgente bloccata su <code>CLOWN_ADDON_URL</code> (o override locale). Filtro stretto sul nome: <code>IT|</code>.</p>
     <form id="f" action="/playlist.m3u8" method="get">
-      <label for="addon">URL manifest.json sorgente</label>
-      <input id="addon" name="addon" type="url" required placeholder="https://esempio-addon.com/manifest.json" />
-      <label for="q">Filtro (default: IT|)</label>
+      <label for="addon">URL manifest.json Clown IPTV (opzionale se già in env)</label>
+      <input id="addon" name="addon" type="url" value="${CLOWN_ADDON_URL.replace(/"/g, "&quot;")}" placeholder="https://clown-iptv.../manifest.json" />
+      <label for="q">Filtro stretto sul nome (default: IT|)</label>
       <input id="q" name="q" type="text" value="IT|" />
       <label class="check">
         <input id="onlyLive" name="onlyLive" type="checkbox" value="1" checked />
@@ -711,13 +697,12 @@ app.get("/", (_req, res) => {
     const status = document.getElementById("status");
 
     function buildUrls() {
-      const a = addon.value.trim();
-      if (!a) return null;
       const params = new URLSearchParams({
-        addon: a,
         q: q.value.trim() || "IT|",
         onlyLive: onlyLive.checked ? "1" : "0"
       });
+      const a = addon.value.trim();
+      if (a) params.set("addon", a);
       const origin = window.location.origin;
       return {
         manifestUrl: origin + "/manifest.json?" + params.toString(),
@@ -728,21 +713,18 @@ app.get("/", (_req, res) => {
 
     function syncDebug() {
       const u = buildUrls();
-      dbgBtn.href = u ? u.debugUrl : "#";
+      dbgBtn.href = u.debugUrl;
     }
 
+    syncDebug();
     addon.addEventListener("input", syncDebug);
     q.addEventListener("input", syncDebug);
     onlyLive.addEventListener("change", syncDebug);
 
     genBtn.addEventListener("click", async () => {
-      if (!addon.checkValidity()) {
-        addon.reportValidity();
-        return;
-      }
       const u = buildUrls();
       genBtn.disabled = true;
-      status.textContent = "Verifica manifest in corso...";
+      status.textContent = "Verifica manifest Clown IPTV...";
       try {
         const res = await fetch(u.manifestUrl);
         if (!res.ok) throw new Error("HTTP " + res.status);
@@ -752,7 +734,7 @@ app.get("/", (_req, res) => {
         directM3u.href = u.m3uUrl;
         dbgBtn.href = u.debugUrl;
         outBox.style.display = "block";
-        status.textContent = "Manifest generato: " + (manifest.name || "Addon") + " (" + manifest.id + ").";
+        status.textContent = "Manifest generato: " + (manifest.name || "Clown IPTV") + " (" + manifest.id + ").";
       } catch (err) {
         status.textContent = "Errore generazione manifest: " + err.message;
       } finally {
@@ -833,14 +815,14 @@ async function handleCatalog(req, res, extraRaw = "") {
   }
 }
 
-app.get("/catalog/tv/cnc_it_live.json", (req, res) => handleCatalog(req, res, ""));
-app.get("/catalog/tv/cnc_it_live/:extra.json", (req, res) => handleCatalog(req, res, req.params.extra || ""));
+app.get("/catalog/tv/clown_it_live.json", (req, res) => handleCatalog(req, res, ""));
+app.get("/catalog/tv/clown_it_live/:extra.json", (req, res) => handleCatalog(req, res, req.params.extra || ""));
 
 app.get("/meta/tv/:id.json", async (req, res) => {
   let record = findRecordByIdParam(req.params.id);
-  if (!record && DEFAULT_ADDON) {
+  if (!record && CLOWN_ADDON_URL) {
     try {
-      await getCachedAddon({ addonUrl: DEFAULT_ADDON, needle: DEFAULT_NEEDLE, onlyLive: true });
+      await getCachedAddon({ addonUrl: CLOWN_ADDON_URL, needle: DEFAULT_NEEDLE, onlyLive: true });
       record = findRecordByIdParam(req.params.id);
     } catch {}
   }
@@ -860,9 +842,9 @@ app.get("/meta/tv/:id.json", async (req, res) => {
 
 app.get("/stream/tv/:id.json", async (req, res) => {
   let record = findRecordByIdParam(req.params.id);
-  if (!record && DEFAULT_ADDON) {
+  if (!record && CLOWN_ADDON_URL) {
     try {
-      await getCachedAddon({ addonUrl: DEFAULT_ADDON, needle: DEFAULT_NEEDLE, onlyLive: true });
+      await getCachedAddon({ addonUrl: CLOWN_ADDON_URL, needle: DEFAULT_NEEDLE, onlyLive: true });
       record = findRecordByIdParam(req.params.id);
     } catch {}
   }
@@ -883,7 +865,7 @@ app.get("/stream/tv/:id.json", async (req, res) => {
   }
   if (record?.url) {
     return res.json({
-      streams: [{ name: "IT Live", title: record.name || "Stream", url: record.url }]
+      streams: [{ name: "Clown IT", title: record.name || "Stream", url: record.url }]
     });
   }
 
@@ -893,7 +875,7 @@ app.get("/stream/tv/:id.json", async (req, res) => {
 app.get("/debug", async (req, res) => {
   const { addonUrl, needle, onlyLive } = resolveAddonParams(req);
   const refresh = req.query.refresh === "1";
-  if (!addonUrl) return res.status(400).json({ error: "Parametro ?addon= o DEFAULT_ADDON mancante" });
+  if (!addonUrl) return res.status(400).json({ error: "CLOWN_ADDON_URL o ?addon= mancante" });
 
   try {
     const cached = await getCachedAddon({ addonUrl, needle, onlyLive, forceRefresh: refresh });
@@ -916,7 +898,7 @@ app.get("/playlist.m3u8", async (req, res) => {
   const { addonUrl, needle, onlyLive } = resolveAddonParams(req);
   const refresh = req.query.refresh === "1";
   if (!addonUrl) {
-    return res.status(400).type("text/plain").send("Parametro ?addon= o DEFAULT_ADDON mancante");
+    return res.status(400).type("text/plain").send("CLOWN_ADDON_URL o ?addon= mancante");
   }
 
   try {
@@ -930,7 +912,7 @@ app.get("/playlist.m3u8", async (req, res) => {
     }
 
     res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
-    res.setHeader("Content-Disposition", 'attachment; filename="canali_it.m3u8"');
+    res.setHeader("Content-Disposition", 'attachment; filename="clown_it.m3u8"');
     return res.send(lines.join("\n"));
   } catch (err) {
     return res.status(502).type("text/plain").send(`Errore: ${err.message}`);
@@ -943,5 +925,5 @@ server.headersTimeout = 0;
 server.keepAliveTimeout = 0;
 
 server.listen(PORT, () => {
-  console.log(`Server listening on port ${PORT}`);
+  console.log(`Clown IPTV server listening on port ${PORT}`);
 });
