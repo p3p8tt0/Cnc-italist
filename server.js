@@ -3,9 +3,9 @@ const http = require('http');
 const clean = u => u.trim().replace(/^stremio:\/\//, 'https://').replace(/\/manifest\.json.*$/, '');
 const SOURCE = clean(process.env.SOURCE_MANIFEST || '');
 const SECRET = process.env.SECRET || '';
-const TYPES = (process.env.LIVE_TYPES || 'tv,channel').split(',');
-const FILTER = /(^|[^A-Z])IT\s*\|/i;
-const TTL = 30 * 60 * 1000;
+const TYPES = (process.env.LIVE_TYPES || '').split(',').filter(Boolean);
+const FILTER = /(^|[^A-Z])IT\s*[|┃│｜]/i;
+const TTL = 60 * 60 * 1000;
 const enc = encodeURIComponent;
 
 async function getJson(path, src = SOURCE) {
@@ -17,17 +17,22 @@ async function getJson(path, src = SOURCE) {
 async function loadChannels(src = SOURCE) {
   const manifest = await getJson('/manifest.json', src);
   const found = new Map();
-  for (const cat of (manifest.catalogs || []).filter(c => TYPES.includes(c.type))) {
+  for (const cat of (manifest.catalogs || []).filter(c => TYPES.length ? TYPES.includes(c.type) : !['movie', 'series'].includes(c.type))) {
     const extras = cat.extra || [];
     // Cataloghi con filtro obbligatorio (es. genere): li scorro tutti
-    const req = extras.find(e => e.isRequired);
-    if (req && !req.options) continue;
-    for (const opt of req ? req.options : [null]) {
+    const genre = extras.find(e => e.name === 'genre');
+    const options = genre?.options || cat.genres || [];
+    if (extras.some(e => e.isRequired && e.name !== 'genre')) continue;
+    // Se ci sono categorie IT| bastano quelle, altrimenti le scorro tutte
+    const itOptions = options.filter(o => FILTER.test(o));
+    const visits = itOptions.length ? itOptions : [...options];
+    if (!genre?.isRequired) visits.unshift(null);
+    for (const opt of visits) {
       const seen = new Set();
       let skip = 0;
       for (let page = 0; page < 100; page++) {
         const args = [];
-        if (opt !== null) args.push(`${req.name}=${enc(opt)}`);
+        if (opt !== null) args.push(`genre=${enc(opt)}`);
         if (skip) args.push(`skip=${skip}`);
         const suffix = args.length ? '/' + args.join('&') : '';
         let metas;
@@ -38,15 +43,14 @@ async function loadChannels(src = SOURCE) {
         if (!fresh.length) break;
         for (const m of fresh) {
           seen.add(m.id);
-          if (FILTER.test(m.name || '')) {
+          if (FILTER.test(m.name || '') || (opt !== null && FILTER.test(opt))) {
             const key = Buffer.from(JSON.stringify([cat.type, m.id])).toString('base64url');
             found.set(key, { ...m, key });
           }
         }
         skip += metas.length;
-        const paged = extras.some(e => e.name === 'skip') || (cat.extraSupported || []).includes('skip');
-        if (!paged) break;
       }
+      console.log(`${cat.type}/${cat.id} [${opt ?? 'tutti'}]: letti ${seen.size}, trovati finora ${found.size}`);
     }
   }
   return found;
@@ -55,10 +59,24 @@ async function loadChannels(src = SOURCE) {
 let cache, cachedAt = 0, loading;
 async function channels() {
   if (cache && Date.now() - cachedAt < TTL) return cache;
-  loading ||= loadChannels()
-    .then(c => { cache = c; cachedAt = Date.now(); return c; })
-    .finally(() => { loading = null; });
-  return cache || loading;
+  const p = refresh();
+  return cache || p;
+}
+
+// Se l'aggiornamento fallisce resta valida la lista precedente
+function refresh() {
+  if (!loading) {
+    loading = loadChannels()
+      .then(c => { cache = c; cachedAt = Date.now(); return c; })
+      .finally(() => { loading = null; });
+    loading.catch(e => console.error('Aggiornamento fallito:', e.message));
+  }
+  return loading;
+}
+
+if (SOURCE) {
+  refresh();
+  setInterval(refresh, TTL);
 }
 
 async function streams(key, src = SOURCE) {
