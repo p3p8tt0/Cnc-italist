@@ -664,4 +664,98 @@ app.get("/catalog/tv/cnc_it_live/:extra.json", async (req, res) => {
     let list = cached.channels;
     const extra = decodeURIComponent(req.params.extra || "");
 
-    const genre
+    const genreMatch = extra.match(/(?:^|&)genre=([^&]+)/);
+    const searchMatch = extra.match(/(?:^|&)search=([^&]+)/);
+    const skipMatch = extra.match(/(?:^|&)skip=(\d+)/);
+
+    if (genreMatch) {
+      const g = genreMatch[1];
+      list = list.filter((c) => c.group === g);
+    }
+    if (searchMatch) {
+      const s = searchMatch[1].toLowerCase();
+      list = list.filter((c) => c.name.toLowerCase().includes(s));
+    }
+    const skip = skipMatch ? Number(skipMatch[1]) : 0;
+
+    const metas = list.slice(skip, skip + 200).map((c) => ({
+      id: c.id,
+      type: "tv",
+      name: c.name,
+      poster: c.logo || undefined,
+      posterShape: "landscape",
+      genres: c.group ? [c.group] : []
+    }));
+
+    res.json({ metas });
+  } catch (err) {
+    res.status(502).json({ metas: [], error: err.message });
+  }
+});
+
+app.get("/stream/tv/:id.json", (req, res) => {
+  const id = decodeURIComponent(req.params.id || "");
+  if (!id.startsWith("itlive:")) return res.json({ streams: [] });
+  const payload = b64DecodeJson(id.slice(7));
+  if (!payload?.url) return res.json({ streams: [] });
+
+  res.json({
+    streams: [
+      {
+        name: "IT Live",
+        title: payload.name || "Stream",
+        url: payload.url,
+        behaviorHints: { notWebReady: true }
+      }
+    ]
+  });
+});
+
+app.get("/debug", async (req, res) => {
+  const { addonUrl, needle, onlyLive } = resolveAddonParams(req);
+  const refresh = req.query.refresh === "1";
+  if (!addonUrl) return res.status(400).json({ error: "Parametro ?addon= o DEFAULT_ADDON mancante" });
+
+  try {
+    const cached = await getCachedAddon({ addonUrl, needle, onlyLive, forceRefresh: refresh });
+    return res.json({
+      count: cached.channels.length,
+      fromCache: cached.fromCache,
+      stale: Boolean(cached.stale),
+      updatedAt: new Date(cached.updatedAt).toISOString(),
+      expiresAt: new Date(cached.expiresAt).toISOString(),
+      debug: cached.debug
+    });
+  } catch (err) {
+    return res.status(502).json({ error: err.message });
+  }
+});
+
+app.get("/playlist.m3u8", async (req, res) => {
+  const { addonUrl, needle, onlyLive } = resolveAddonParams(req);
+  const refresh = req.query.refresh === "1";
+  if (!addonUrl) {
+    return res.status(400).type("text/plain").send("Parametro ?addon= o DEFAULT_ADDON mancante");
+  }
+
+  try {
+    const cached = await getCachedAddon({ addonUrl, needle, onlyLive, forceRefresh: refresh });
+    const lines = ["#EXTM3U"];
+    for (const e of cached.channels) {
+      lines.push(
+        `#EXTINF:-1 tvg-name="${escapeM3u(e.name)}" tvg-logo="${escapeM3u(e.logo)}" group-title="${escapeM3u(e.group)}",${escapeM3u(e.name)}`
+      );
+      lines.push(e.url);
+    }
+
+    res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
+    res.setHeader("Content-Disposition", 'attachment; filename="canali_it.m3u8"');
+    return res.send(lines.join("\n"));
+  } catch (err) {
+    return res.status(502).type("text/plain").send(`Errore: ${err.message}`);
+  }
+});
+
+app.listen(PORT, () => {
+  console.log(`Server listening on port ${PORT}`);
+});
