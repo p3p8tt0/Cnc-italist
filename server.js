@@ -1,4 +1,5 @@
 const express = require("express");
+const crypto = require("crypto");
 const app = express();
 const PORT = process.env.PORT || 3000;
 
@@ -8,7 +9,6 @@ const MAX_SKIP_PAGES = 40;
 const STREAM_CONCURRENCY = 2;
 const CACHE_TTL_MS = 60 * 60 * 1000; // 1 ora
 
-// Cache in memoria: chiave -> { updatedAt, expiresAt, channels, debug, promise }
 const cacheStore = new Map();
 
 function baseFromManifest(manifestUrl) {
@@ -38,6 +38,16 @@ function b64DecodeJson(str) {
   } catch {
     return null;
   }
+}
+
+function buildAddonId(addonUrl, needle) {
+  const base = baseFromManifest(addonUrl) || "default";
+  const digest = crypto
+    .createHash("sha1")
+    .update(`${base}|${needle || DEFAULT_NEEDLE}`)
+    .digest("hex")
+    .slice(0, 10);
+  return `org.render.stremio.itlive.${digest}`;
 }
 
 async function fetchJson(url, timeoutMs = 12000) {
@@ -259,11 +269,14 @@ async function scanAddonFresh({ addonUrl, needle, onlyLive }) {
     const direct = decodeChannelFromId(meta.id);
     if (direct) {
       debug.decodedDirectly += 1;
+      const name = direct.name || meta.name || meta.id;
+      const logo = direct.logo || meta.poster || "";
+      const group = direct.group || cat.name || needle || "TV";
       return {
-        id: `itlive:${b64EncodeJson({ name: direct.name || meta.name || meta.id, url: direct.url, logo: direct.logo || meta.poster || "", group: direct.group || cat.name || needle || "TV" })}`,
-        name: direct.name || meta.name || meta.id,
-        logo: direct.logo || meta.poster || "",
-        group: direct.group || cat.name || needle || "TV",
+        id: `itlive:${b64EncodeJson({ name, url: direct.url, logo, group })}`,
+        name,
+        logo,
+        group,
         url: direct.url
       };
     }
@@ -321,19 +334,17 @@ async function getCachedAddon({ addonUrl, needle, onlyLive, forceRefresh = false
     return { ...entry, fromCache: true };
   }
 
-  // Se c'è già una cache scaduta, restituiscila subito e aggiorna in background (stale-while-revalidate)
   if (!forceRefresh && entry && entry.channels) {
     if (!entry.promise) {
       entry.promise = scanAddonFresh({ addonUrl, needle, onlyLive })
         .then((res) => {
-          const updated = {
+          cacheStore.set(key, {
             updatedAt: Date.now(),
             expiresAt: Date.now() + CACHE_TTL_MS,
             channels: res.channels,
             debug: res.debug,
             promise: null
-          };
-          cacheStore.set(key, updated);
+          });
         })
         .catch((err) => {
           console.error("[cache-bg-error]", err.message);
@@ -369,7 +380,6 @@ async function getCachedAddon({ addonUrl, needle, onlyLive, forceRefresh = false
   }
 }
 
-// Refresh orario automatico su tutte le chiavi già in cache
 setInterval(() => {
   for (const [key, entry] of cacheStore.entries()) {
     if (!entry?.debug?.baseUrl || entry.promise) continue;
@@ -403,15 +413,14 @@ function resolveAddonParams(req) {
   return { addonUrl, needle, onlyLive };
 }
 
-function buildManifest(req, needle) {
-  const qParam = encodeURIComponent(needle || DEFAULT_NEEDLE);
-  const addonParam = req.query.addon ? `addon=${encodeURIComponent(req.query.addon)}&` : "";
-  const baseQuery = `?${addonParam}q=${qParam}`;
+function buildManifest(req, addonUrl, needle) {
+  const id = buildAddonId(addonUrl, needle);
+  const label = needle || "ALL";
   return {
-    id: "org.render.stremio.itlive",
+    id,
     version: "1.0.0",
-    name: `IT Live Bridge (${needle || "ALL"})`,
-    description: "Addon generato su Render con cache oraria e export M3U8.",
+    name: `IT Live Bridge (${label})`,
+    description: "Addon Stremio con cache oraria (1h) ed export M3U8.",
     resources: ["catalog", "stream"],
     types: ["tv"],
     idPrefixes: ["itlive:"],
@@ -419,7 +428,7 @@ function buildManifest(req, needle) {
       {
         type: "tv",
         id: "cnc_it_live",
-        name: `Canali ${needle || "Live"}`,
+        name: `Canali ${label}`,
         extra: [
           { name: "genre", isRequired: false },
           { name: "search", isRequired: false },
@@ -429,8 +438,7 @@ function buildManifest(req, needle) {
     ],
     behaviorHints: {
       configurable: true,
-      configurationRequired: !DEFAULT_ADDON && !req.query.addon,
-      configUrl: `${req.protocol}://${req.get("host")}/${baseQuery}`
+      configurationRequired: !DEFAULT_ADDON && !addonUrl
     }
   };
 }
@@ -480,19 +488,23 @@ app.get("/", (_req, res) => {
       background: #4f7cff; color: #fff; font-size: .95rem; font-weight: 600;
       cursor: pointer;
     }
-    a.btn.secondary { background: #252b38; color: #dbe1ec; flex: 0 0 auto; }
-    .out {
-      margin-top: 1.1rem; background: #0f1115; border: 1px solid #262b36;
-      border-radius: 10px; padding: .9rem; font-size: .86rem; word-break: break-all;
+    button.secondary, a.btn.secondary { background: #252b38; color: #dbe1ec; flex: 0 0 auto; }
+    .box {
+      margin-top: 1.15rem; background: #0f1115; border: 1px solid #262b36;
+      border-radius: 10px; padding: .95rem; display: none;
     }
-    .out a { color: #7aa2ff; }
+    .copy-row { display: flex; gap: .5rem; margin-top: .45rem; }
+    .copy-row input { margin-bottom: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .85rem; }
+    .copy-row button { flex: 0 0 auto; padding: .65rem .9rem; font-size: .88rem; }
+    .meta-links { margin-top: .75rem; font-size: .85rem; }
+    .meta-links a { color: #7aa2ff; }
     #status { margin-top: .75rem; font-size: .86rem; color: #9aa3b2; }
   </style>
 </head>
 <body>
   <main class="card">
     <h1>Stremio IT Live Addon + M3U8</h1>
-    <p>Genera un addon Stremio con cache oraria (1h) e scarica la playlist <code>.m3u8</code> aggiornata.</p>
+    <p>Incolla il <code>manifest.json</code> sorgente, genera il link manifest per Stremio (con cache oraria) oppure scarica la playlist <code>.m3u8</code>.</p>
     <form id="f" action="/playlist.m3u8" method="get">
       <label for="addon">URL manifest.json sorgente</label>
       <input id="addon" name="addon" type="url" required placeholder="https://esempio-addon.com/manifest.json" />
@@ -503,12 +515,23 @@ app.get("/", (_req, res) => {
         Solo cataloghi live
       </label>
       <div class="row">
+        <button id="genBtn" type="button">Genera manifest</button>
         <button type="submit">Scarica .m3u8</button>
-        <a id="installBtn" class="btn secondary" href="#">Installa in Stremio</a>
         <a id="dbgBtn" class="btn secondary" href="#" target="_blank" rel="noopener">Debug</a>
       </div>
     </form>
-    <div class="out" id="links">Compila l'URL del manifest per vedere il link Stremio e M3U8.</div>
+
+    <div class="box" id="outBox">
+      <label for="manifestOut">URL manifest da copiare e incollare in Stremio</label>
+      <div class="copy-row">
+        <input id="manifestOut" type="text" readonly />
+        <button id="copyBtn" type="button" class="secondary">Copia</button>
+      </div>
+      <div class="meta-links">
+        <a id="openManifest" href="#" target="_blank" rel="noopener">Apri manifest.json</a> ·
+        <a id="directM3u" href="#" target="_blank" rel="noopener">Link diretto .m3u8</a>
+      </div>
+    </div>
     <div id="status"></div>
   </main>
   <script>
@@ -516,47 +539,89 @@ app.get("/", (_req, res) => {
     const addon = document.getElementById("addon");
     const q = document.getElementById("q");
     const onlyLive = document.getElementById("onlyLive");
-    const installBtn = document.getElementById("installBtn");
+    const genBtn = document.getElementById("genBtn");
     const dbgBtn = document.getElementById("dbgBtn");
-    const links = document.getElementById("links");
+    const outBox = document.getElementById("outBox");
+    const manifestOut = document.getElementById("manifestOut");
+    const copyBtn = document.getElementById("copyBtn");
+    const openManifest = document.getElementById("openManifest");
+    const directM3u = document.getElementById("directM3u");
     const status = document.getElementById("status");
 
-    function updateLinks() {
+    function buildUrls() {
       const a = addon.value.trim();
-      if (!a) return;
+      if (!a) return null;
       const params = new URLSearchParams({
         addon: a,
         q: q.value.trim() || "IT|",
         onlyLive: onlyLive.checked ? "1" : "0"
       });
       const origin = window.location.origin;
-      const manifestHttp = origin + "/manifest.json?" + params.toString();
-      const stremioUrl = manifestHttp.replace(/^https?:\/\//i, "stremio://");
-      const m3uUrl = origin + "/playlist.m3u8?" + params.toString();
-
-      installBtn.href = stremioUrl;
-      dbgBtn.href = origin + "/debug?" + params.toString();
-      links.innerHTML =
-        '<div><b>Manifest Stremio:</b> <a href="' + manifestHttp + '" target="_blank">' + manifestHttp + '</a></div>' +
-        '<div style="margin-top:.4rem"><b>Playlist M3U8:</b> <a href="' + m3uUrl + '" target="_blank">' + m3uUrl + '</a></div>';
+      return {
+        manifestUrl: origin + "/manifest.json?" + params.toString(),
+        m3uUrl: origin + "/playlist.m3u8?" + params.toString(),
+        debugUrl: origin + "/debug?" + params.toString()
+      };
     }
 
-    addon.addEventListener("input", updateLinks);
-    q.addEventListener("input", updateLinks);
-    onlyLive.addEventListener("change", updateLinks);
+    function syncDebug() {
+      const u = buildUrls();
+      dbgBtn.href = u ? u.debugUrl : "#";
+    }
+
+    addon.addEventListener("input", syncDebug);
+    q.addEventListener("input", syncDebug);
+    onlyLive.addEventListener("change", syncDebug);
+
+    genBtn.addEventListener("click", async () => {
+      if (!addon.checkValidity()) {
+        addon.reportValidity();
+        return;
+      }
+      const u = buildUrls();
+      genBtn.disabled = true;
+      status.textContent = "Verifica manifest e prima scansione in corso...";
+      try {
+        const res = await fetch(u.manifestUrl);
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const manifest = await res.json();
+        manifestOut.value = u.manifestUrl;
+        openManifest.href = u.manifestUrl;
+        directM3u.href = u.m3uUrl;
+        dbgBtn.href = u.debugUrl;
+        outBox.style.display = "block";
+        status.textContent = "Manifest generato: " + (manifest.name || "Addon") + " (" + manifest.id + ").";
+      } catch (err) {
+        status.textContent = "Errore generazione manifest: " + err.message;
+      } finally {
+        genBtn.disabled = false;
+      }
+    });
+
+    copyBtn.addEventListener("click", async () => {
+      manifestOut.select();
+      try {
+        await navigator.clipboard.writeText(manifestOut.value);
+        copyBtn.textContent = "Copiato";
+      } catch {
+        document.execCommand("copy");
+        copyBtn.textContent = "Copiato";
+      }
+      setTimeout(() => { copyBtn.textContent = "Copia"; }, 1800);
+    });
+
     f.addEventListener("submit", () => {
-      updateLinks();
-      status.textContent = "Aggiornamento cache / generazione M3U8 in corso...";
+      syncDebug();
+      status.textContent = "Preparazione download .m3u8...";
     });
   </script>
 </body>
 </html>`);
 });
 
-// --- Endpoint Addon Stremio ---
 app.get("/manifest.json", (req, res) => {
-  const { needle } = resolveAddonParams(req);
-  res.json(buildManifest(req, needle));
+  const { addonUrl, needle } = resolveAddonParams(req);
+  res.json(buildManifest(req, addonUrl, needle));
 });
 
 app.get("/catalog/tv/cnc_it_live.json", async (req, res) => {
@@ -568,7 +633,6 @@ app.get("/catalog/tv/cnc_it_live.json", async (req, res) => {
     const groups = [...new Set(cached.channels.map((c) => c.group).filter(Boolean))].sort();
     let list = cached.channels;
 
-    const extraPath = "";
     const genre = req.query.genre;
     const search = String(req.query.search || "").trim().toLowerCase();
     const skip = Number(req.query.skip || 0) || 0;
@@ -591,7 +655,6 @@ app.get("/catalog/tv/cnc_it_live.json", async (req, res) => {
   }
 });
 
-// Supporto rotte Stremio con extra in path: /catalog/tv/cnc_it_live/genre=ITALY%20SPORT.json
 app.get("/catalog/tv/cnc_it_live/:extra.json", async (req, res) => {
   const { addonUrl, needle, onlyLive } = resolveAddonParams(req);
   if (!addonUrl) return res.json({ metas: [] });
@@ -601,99 +664,4 @@ app.get("/catalog/tv/cnc_it_live/:extra.json", async (req, res) => {
     let list = cached.channels;
     const extra = decodeURIComponent(req.params.extra || "");
 
-    const genreMatch = extra.match(/(?:^|&)genre=([^&]+)/);
-    const searchMatch = extra.match(/(?:^|&)search=([^&]+)/);
-    const skipMatch = extra.match(/(?:^|&)skip=(\d+)/);
-
-    if (genreMatch) {
-      const g = genreMatch[1];
-      list = list.filter((c) => c.group === g);
-    }
-    if (searchMatch) {
-      const s = searchMatch[1].toLowerCase();
-      list = list.filter((c) => c.name.toLowerCase().includes(s));
-    }
-    const skip = skipMatch ? Number(skipMatch[1]) : 0;
-
-    const metas = list.slice(skip, skip + 200).map((c) => ({
-      id: c.id,
-      type: "tv",
-      name: c.name,
-      poster: c.logo || undefined,
-      posterShape: "landscape",
-      genres: c.group ? [c.group] : []
-    }));
-
-    res.json({ metas });
-  } catch (err) {
-    res.status(502).json({ metas: [], error: err.message });
-  }
-});
-
-app.get("/stream/tv/:id.json", (req, res) => {
-  const id = decodeURIComponent(req.params.id || "");
-  if (!id.startsWith("itlive:")) return res.json({ streams: [] });
-  const payload = b64DecodeJson(id.slice(7));
-  if (!payload?.url) return res.json({ streams: [] });
-
-  res.json({
-    streams: [
-      {
-        name: "IT Live",
-        title: payload.name || "Stream",
-        url: payload.url,
-        behaviorHints: { notWebReady: true }
-      }
-    ]
-  });
-});
-
-// --- Debug & Export M3U8 ---
-app.get("/debug", async (req, res) => {
-  const { addonUrl, needle, onlyLive } = resolveAddonParams(req);
-  const refresh = req.query.refresh === "1";
-  if (!addonUrl) return res.status(400).json({ error: "Parametro ?addon= o DEFAULT_ADDON mancante" });
-
-  try {
-    const cached = await getCachedAddon({ addonUrl, needle, onlyLive, forceRefresh: refresh });
-    return res.json({
-      count: cached.channels.length,
-      fromCache: cached.fromCache,
-      stale: Boolean(cached.stale),
-      updatedAt: new Date(cached.updatedAt).toISOString(),
-      expiresAt: new Date(cached.expiresAt).toISOString(),
-      debug: cached.debug
-    });
-  } catch (err) {
-    return res.status(502).json({ error: err.message });
-  }
-});
-
-app.get("/playlist.m3u8", async (req, res) => {
-  const { addonUrl, needle, onlyLive } = resolveAddonParams(req);
-  const refresh = req.query.refresh === "1";
-  if (!addonUrl) {
-    return res.status(400).type("text/plain").send("Parametro ?addon= o DEFAULT_ADDON mancante");
-  }
-
-  try {
-    const cached = await getCachedAddon({ addonUrl, needle, onlyLive, forceRefresh: refresh });
-    const lines = ["#EXTM3U"];
-    for (const e of cached.channels) {
-      lines.push(
-        `#EXTINF:-1 tvg-name="${escapeM3u(e.name)}" tvg-logo="${escapeM3u(e.logo)}" group-title="${escapeM3u(e.group)}",${escapeM3u(e.name)}`
-      );
-      lines.push(e.url);
-    }
-
-    res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
-    res.setHeader("Content-Disposition", 'attachment; filename="canali_it.m3u8"');
-    return res.send(lines.join("\n"));
-  } catch (err) {
-    return res.status(502).type("text/plain").send(`Errore: ${err.message}`);
-  }
-});
-
-app.listen(PORT, () => {
-  console.log(`Server listening on port ${PORT}`);
-});
+    const genre
