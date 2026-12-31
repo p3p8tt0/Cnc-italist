@@ -11,8 +11,8 @@ const CACHE_TTL_MS = 60 * 60 * 1000; // 1 ora
 const CONSECUTIVE_EMPTY_LIMIT = 3;
 const CONSECUTIVE_DUP_LIMIT = 3;
 
-const cacheStore = new Map();
-const channelLookup = new Map(); // shortHash -> { id, name, logo, group, url }
+const cacheStore = new Map(); // cacheKey -> { updatedAt, expiresAt, channels, lookup, debug, promise }
+const fallbackLookup = new Map(); // shortHash -> channel
 
 function baseFromManifest(manifestUrl) {
   return String(manifestUrl || "")
@@ -37,6 +37,10 @@ function buildAddonId(addonUrl, needle) {
     .digest("hex")
     .slice(0, 10);
   return `org.render.stremio.itlive.${digest}`;
+}
+
+function getCacheKey(addonUrl, needle, onlyLive) {
+  return `${baseFromManifest(addonUrl)}|${String(needle || "").toLowerCase()}|${onlyLive ? "1" : "0"}`;
 }
 
 async function fetchJson(url) {
@@ -77,9 +81,13 @@ function getGenreOptions(cat) {
   return genreExtra.options.filter(Boolean).map(String);
 }
 
+function normalizePipe(v) {
+  return String(v || "").toLowerCase().replace(/\s*\|\s*/g, "|");
+}
+
 function matchesFilter(meta, cat, needle) {
   if (!needle) return true;
-  const q = needle.toLowerCase().replace(/\s*\|\s*/g, "|");
+  const q = normalizePipe(needle);
   const parts = [
     cat?.name,
     cat?.id,
@@ -90,7 +98,7 @@ function matchesFilter(meta, cat, needle) {
     ...(Array.isArray(meta?.genres) ? meta.genres : [])
   ]
     .filter(Boolean)
-    .map((s) => String(s).toLowerCase().replace(/\s*\|\s*/g, "|"));
+    .map(normalizePipe);
   return parts.some((s) => s.includes(q));
 }
 
@@ -211,7 +219,7 @@ async function fetchAllCatalogMetas(baseUrl, cat, needle, debugInfo) {
   const canSkip = supportsSkipExtra(cat);
   const step = getSkipStep(cat);
 
-  const metas = await fetchPaginatedPath(
+  const rawMetas = await fetchPaginatedPath(
     baseUrl,
     basePath,
     canSkip,
@@ -220,10 +228,21 @@ async function fetchAllCatalogMetas(baseUrl, cat, needle, debugInfo) {
     `${cat.type}/${cat.id}`
   );
 
-  // Fallback / integrazione per genre dichiarate nel manifest che contengono il filtro (es. IT / ITALY)
-  const q = String(needle || "").toLowerCase().replace(/\s*\|\s*/g, "|");
+  // Deduplica prima del filtro mantenendo l'ordine di arrivo
+  const byId = new Map();
+  for (const m of rawMetas) {
+    if (!m?.id) continue;
+    if (!byId.has(m.id)) {
+      byId.set(m.id, m);
+    } else if (Array.isArray(m.genres) && m.genres.length) {
+      const existing = byId.get(m.id);
+      existing.genres = [...new Set([...(existing.genres || []), ...m.genres])];
+    }
+  }
+
+  const q = normalizePipe(needle);
   const genreOptions = getGenreOptions(cat).filter((g) => {
-    const gl = g.toLowerCase().replace(/\s*\|\s*/g, "|");
+    const gl = normalizePipe(g);
     return !q || gl.includes(q) || gl.includes("italy") || gl.startsWith("it");
   });
 
@@ -238,12 +257,18 @@ async function fetchAllCatalogMetas(baseUrl, cat, needle, debugInfo) {
       `${cat.type}/${cat.id} [genre=${genre}]`
     );
     for (const m of genreMetas) {
-      if (!m.genres || !m.genres.length) m.genres = [genre];
-      metas.push(m);
+      if (!m?.id) continue;
+      if (!byId.has(m.id)) {
+        m.genres = [...new Set([...(Array.isArray(m.genres) ? m.genres : []), genre])];
+        byId.set(m.id, m);
+      } else {
+        const existing = byId.get(m.id);
+        existing.genres = [...new Set([...(existing.genres || []), ...(m.genres || []), genre])];
+      }
     }
   }
 
-  return metas;
+  return [...byId.values()];
 }
 
 async function mapLimit(items, limit, worker) {
@@ -266,15 +291,19 @@ async function mapLimit(items, limit, worker) {
   return results;
 }
 
-function registerChannel(channel) {
-  const key = shortHash(`${channel.url}|${channel.name}`);
-  const id = `itlive:${key}`;
-  const record = { ...channel, id };
-  channelLookup.set(key, record);
-  return record;
+function compareChannelsDeterministic(a, b) {
+  const ga = String(a.group || "").toLowerCase();
+  const gb = String(b.group || "").toLowerCase();
+  if (ga !== gb) return ga.localeCompare(gb, "it", { sensitivity: "base" });
+
+  const na = String(a.name || "").toLowerCase();
+  const nb = String(b.name || "").toLowerCase();
+  if (na !== nb) return na.localeCompare(nb, "it", { sensitivity: "base" });
+
+  return String(a.url || "").localeCompare(String(b.url || ""));
 }
 
-async function scanAddonFresh({ addonUrl, needle, onlyLive }) {
+async function scanAddonFresh({ addonUrl, needle, onlyLive, cacheKey }) {
   const baseUrl = baseFromManifest(new URL(addonUrl).toString());
   const manifest = await fetchJson(`${baseUrl}/manifest.json`);
   const allCatalogs = Array.isArray(manifest?.catalogs) ? manifest.catalogs : [];
@@ -287,6 +316,7 @@ async function scanAddonFresh({ addonUrl, needle, onlyLive }) {
     selectedCatalogs: catalogs.map((c) => ({ id: c.id, type: c.type, name: c.name })),
     pagesFetched: 0,
     totalMetasRead: 0,
+    dedupedMetasCount: 0,
     matchedCount: 0,
     decodedDirectly: 0,
     streamErrors: [],
@@ -294,73 +324,89 @@ async function scanAddonFresh({ addonUrl, needle, onlyLive }) {
     skippedNoUrl: 0
   };
 
-  const candidates = [];
-  const seenKeys = new Set();
+  const candidatesById = new Map();
 
   for (const cat of catalogs) {
     const metas = await fetchAllCatalogMetas(baseUrl, cat, needle, debug);
     debug.totalMetasRead += metas.length;
 
+    // Deduplica per cat.type:meta.id PRIMA del filtro
     for (const meta of metas) {
       if (!meta?.id) continue;
-      if (!matchesFilter(meta, cat, needle)) continue;
-
       const key = `${cat.type}:${meta.id}`;
-      if (seenKeys.has(key)) continue;
-      seenKeys.add(key);
-
-      candidates.push({ cat, meta });
+      if (!candidatesById.has(key)) {
+        candidatesById.set(key, { cat, meta });
+      }
     }
   }
 
+  debug.dedupedMetasCount = candidatesById.size;
+
+  const candidates = [...candidatesById.values()].filter(({ cat, meta }) =>
+    matchesFilter(meta, cat, needle)
+  );
   debug.matchedCount = candidates.length;
 
+  const localLookup = new Map();
+
   const entries = await mapLimit(candidates, STREAM_CONCURRENCY, async ({ cat, meta }) => {
+    let name = meta.name || meta.id;
+    let logo = meta.poster || "";
+    let group = String(cat.name || needle || "TV").trim();
+    let url = null;
+
     const direct = decodeChannelFromId(meta.id);
     if (direct) {
       debug.decodedDirectly += 1;
-      const name = direct.name || meta.name || meta.id;
-      const logo = direct.logo || meta.poster || "";
-      const group = String(direct.group || cat.name || needle || "TV").trim();
-      return registerChannel({ name, logo, group, url: direct.url });
-    }
-
-    const streamUrl = `${baseUrl}/stream/${encodeURIComponent(cat.type)}/${encodeURIComponent(meta.id)}.json`;
-    try {
-      const streamData = await fetchJson(streamUrl);
-      const url = extractStreamUrl(streamData);
-      if (!url) {
-        debug.skippedNoUrl += 1;
+      name = direct.name || name;
+      logo = direct.logo || logo;
+      group = String(direct.group || group).trim();
+      url = direct.url;
+    } else {
+      const streamUrl = `${baseUrl}/stream/${encodeURIComponent(cat.type)}/${encodeURIComponent(meta.id)}.json`;
+      try {
+        const streamData = await fetchJson(streamUrl);
+        url = extractStreamUrl(streamData);
+        if (!url) {
+          debug.skippedNoUrl += 1;
+          return null;
+        }
+        const matchedGenre = Array.isArray(meta?.genres)
+          ? meta.genres.find((g) => normalizePipe(g).includes(normalizePipe(needle)))
+          : null;
+        group = String(matchedGenre || group).trim();
+      } catch (err) {
+        debug.streamErrors.push({
+          id: meta.id,
+          name: meta.name || "",
+          error: err.message
+        });
         return null;
       }
-
-      const matchedGenre = Array.isArray(meta?.genres)
-        ? meta.genres.find((g) => String(g).toLowerCase().includes(needle.toLowerCase()))
-        : null;
-      const name = meta.name || meta.id;
-      const logo = meta.poster || "";
-      const group = String(matchedGenre || cat.name || needle || "TV").trim();
-
-      return registerChannel({ name, logo, group, url });
-    } catch (err) {
-      debug.streamErrors.push({
-        id: meta.id,
-        name: meta.name || "",
-        error: err.message
-      });
-      return null;
     }
+
+    const hashKey = shortHash(`${cacheKey}|${cat.type}|${meta.id}|${url}`);
+    const record = {
+      hashKey,
+      id: `itlive:${hashKey}`,
+      name,
+      logo,
+      group,
+      url
+    };
+
+    localLookup.set(hashKey, record);
+    fallbackLookup.set(hashKey, record);
+    return record;
   });
 
-  const channels = entries.filter(Boolean);
-  console.log(
-    `[cache-refresh] addon=${baseUrl} q="${needle}" pages=${debug.pagesFetched} matched=${debug.matchedCount} channels=${channels.length} lookupSize=${channelLookup.size} errors=${debug.streamErrors.length}`
-  );
-  return { channels, debug };
-}
+  const channels = entries.filter(Boolean).sort(compareChannelsDeterministic);
 
-function getCacheKey(addonUrl, needle, onlyLive) {
-  return `${baseFromManifest(addonUrl)}|${needle.toLowerCase()}|${onlyLive ? "1" : "0"}`;
+  console.log(
+    `[cache-refresh] key=${cacheKey} pages=${debug.pagesFetched} deduped=${debug.dedupedMetasCount} matched=${debug.matchedCount} channels=${channels.length} errors=${debug.streamErrors.length}`
+  );
+
+  return { channels, lookup: localLookup, debug };
 }
 
 async function getCachedAddon({ addonUrl, needle, onlyLive, forceRefresh = false }) {
@@ -369,17 +415,18 @@ async function getCachedAddon({ addonUrl, needle, onlyLive, forceRefresh = false
   const entry = cacheStore.get(key);
 
   if (!forceRefresh && entry && entry.channels && entry.expiresAt > now) {
-    return { ...entry, fromCache: true };
+    return { ...entry, cacheKey: key, fromCache: true };
   }
 
   if (!forceRefresh && entry && entry.channels) {
     if (!entry.promise) {
-      entry.promise = scanAddonFresh({ addonUrl, needle, onlyLive })
+      entry.promise = scanAddonFresh({ addonUrl, needle, onlyLive, cacheKey: key })
         .then((res) => {
           cacheStore.set(key, {
             updatedAt: Date.now(),
             expiresAt: Date.now() + CACHE_TTL_MS,
             channels: res.channels,
+            lookup: res.lookup,
             debug: res.debug,
             promise: null
           });
@@ -389,16 +436,16 @@ async function getCachedAddon({ addonUrl, needle, onlyLive, forceRefresh = false
           entry.promise = null;
         });
     }
-    return { ...entry, fromCache: true, stale: true };
+    return { ...entry, cacheKey: key, fromCache: true, stale: true };
   }
 
   if (entry?.promise) {
     await entry.promise;
     const after = cacheStore.get(key);
-    if (after?.channels) return { ...after, fromCache: true };
+    if (after?.channels) return { ...after, cacheKey: key, fromCache: true };
   }
 
-  const promise = scanAddonFresh({ addonUrl, needle, onlyLive });
+  const promise = scanAddonFresh({ addonUrl, needle, onlyLive, cacheKey: key });
   cacheStore.set(key, { ...(entry || {}), promise });
 
   try {
@@ -407,11 +454,12 @@ async function getCachedAddon({ addonUrl, needle, onlyLive, forceRefresh = false
       updatedAt: Date.now(),
       expiresAt: Date.now() + CACHE_TTL_MS,
       channels: res.channels,
+      lookup: res.lookup,
       debug: res.debug,
       promise: null
     };
     cacheStore.set(key, fresh);
-    return { ...fresh, fromCache: false };
+    return { ...fresh, cacheKey: key, fromCache: false };
   } catch (err) {
     cacheStore.delete(key);
     throw err;
@@ -426,13 +474,15 @@ setInterval(() => {
     entry.promise = scanAddonFresh({
       addonUrl,
       needle: needle || DEFAULT_NEEDLE,
-      onlyLive: liveFlag !== "0"
+      onlyLive: liveFlag !== "0",
+      cacheKey: key
     })
       .then((res) => {
         cacheStore.set(key, {
           updatedAt: Date.now(),
           expiresAt: Date.now() + CACHE_TTL_MS,
           channels: res.channels,
+          lookup: res.lookup,
           debug: res.debug,
           promise: null
         });
@@ -458,7 +508,7 @@ function buildManifest(addonUrl, needle) {
     id,
     version: "1.0.0",
     name: `IT Live Bridge (${label})`,
-    description: "Addon Stremio con cache oraria (1h), lookup hash corto ed export M3U8.",
+    description: "Addon Stremio con lookup isolato per cache, deduplica pre-filtro e ordinamento deterministico.",
     resources: ["catalog", "stream"],
     types: ["tv"],
     idPrefixes: ["itlive:"],
@@ -676,7 +726,9 @@ async function handleCatalog(req, res, extraRaw = "") {
 
   try {
     const cached = await getCachedAddon({ addonUrl, needle, onlyLive });
-    const groups = [...new Set(cached.channels.map((c) => c.group).filter(Boolean))].sort();
+    const groups = [...new Set(cached.channels.map((c) => c.group).filter(Boolean))].sort((a, b) =>
+      a.localeCompare(b, "it", { sensitivity: "base" })
+    );
     let list = cached.channels;
 
     const parsed = parseExtraString(extraRaw);
@@ -718,16 +770,34 @@ app.get("/stream/tv/:id.json", async (req, res) => {
   }
 
   const key = raw.startsWith("itlive:") ? raw.slice(7) : raw;
-  let record = channelLookup.get(key);
+  const { addonUrl, needle, onlyLive } = resolveAddonParams(req);
 
-  // Se il container si è riavviato e la mappa è vuota, prova a riscaldare la cache dal DEFAULT_ADDON
+  let record = null;
+  if (addonUrl) {
+    const cacheKey = getCacheKey(addonUrl, needle, onlyLive);
+    const entry = cacheStore.get(cacheKey);
+    if (entry?.lookup) record = entry.lookup.get(key) || null;
+  }
+
+  if (!record) {
+    for (const entry of cacheStore.values()) {
+      if (entry?.lookup?.has(key)) {
+        record = entry.lookup.get(key);
+        break;
+      }
+    }
+  }
+
+  if (!record) record = fallbackLookup.get(key) || null;
+
   if (!record && DEFAULT_ADDON && cacheStore.size === 0) {
     try {
-      const firstKey = [...cacheStore.keys()][0];
-      if (!firstKey) {
-        await getCachedAddon({ addonUrl: DEFAULT_ADDON, needle: DEFAULT_NEEDLE, onlyLive: true });
-        record = channelLookup.get(key);
-      }
+      const warmed = await getCachedAddon({
+        addonUrl: DEFAULT_ADDON,
+        needle: DEFAULT_NEEDLE,
+        onlyLive: true
+      });
+      record = warmed.lookup?.get(key) || fallbackLookup.get(key) || null;
     } catch {}
   }
 
@@ -752,8 +822,9 @@ app.get("/debug", async (req, res) => {
   try {
     const cached = await getCachedAddon({ addonUrl, needle, onlyLive, forceRefresh: refresh });
     return res.json({
+      cacheKey: cached.cacheKey,
       count: cached.channels.length,
-      lookupSize: channelLookup.size,
+      lookupSize: cached.lookup ? cached.lookup.size : 0,
       fromCache: cached.fromCache,
       stale: Boolean(cached.stale),
       updatedAt: new Date(cached.updatedAt).toISOString(),
