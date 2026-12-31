@@ -4,7 +4,7 @@ const PORT = process.env.PORT || 3000;
 
 const DEFAULT_NEEDLE = "IT|";
 const MAX_SKIP_PAGES = 40;
-const STREAM_CONCURRENCY = 10;
+const STREAM_CONCURRENCY = 2;
 
 function baseFromManifest(manifestUrl) {
   return String(manifestUrl || "")
@@ -15,14 +15,6 @@ function baseFromManifest(manifestUrl) {
 
 function escapeM3u(v) {
   return String(v || "").replace(/[\r\n]+/g, " ").replace(/"/g, "'");
-}
-
-function escapeHtml(v) {
-  return String(v || "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
 }
 
 async function fetchJson(url, timeoutMs = 12000) {
@@ -89,6 +81,30 @@ function isLiveCatalog(cat, onlyLive) {
   if (id.includes("tv") || id.includes("live") || id.includes("channel")) return true;
   if (name.includes("tv") || name.includes("live") || name.includes("canali")) return true;
   return false;
+}
+
+function decodeChannelFromId(metaId) {
+  if (typeof metaId !== "string") return null;
+  const raw = metaId.startsWith("cnc:") ? metaId.slice(4) : metaId;
+  try {
+    const normalized = raw.replace(/-/g, "+").replace(/_/g, "/");
+    const padded = normalized + "=".repeat((4 - (normalized.length % 4)) % 4);
+    const decoded = Buffer.from(padded, "base64").toString("utf8");
+    const jsonStart = decoded.indexOf("{");
+    if (jsonStart === -1) return null;
+    const obj = JSON.parse(decoded.slice(jsonStart));
+    if (typeof obj?.url === "string" && /^https?:\/\//i.test(obj.url)) {
+      return {
+        name: obj.name || null,
+        url: obj.url,
+        logo: obj.logo || "",
+        group: obj.section || ""
+      };
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 function extractStreamUrl(streamData) {
@@ -189,6 +205,7 @@ async function scanAddon({ addonUrl, needle, onlyLive, includeDebug = false }) {
     pagesFetched: 0,
     totalMetasRead: 0,
     matchedCount: 0,
+    decodedDirectly: 0,
     streamErrors: [],
     catalogErrors: [],
     skippedNoUrl: 0
@@ -216,6 +233,17 @@ async function scanAddon({ addonUrl, needle, onlyLive, includeDebug = false }) {
   debugInfo.matchedCount = candidates.length;
 
   const entries = await mapLimit(candidates, STREAM_CONCURRENCY, async ({ cat, meta }) => {
+    const direct = decodeChannelFromId(meta.id);
+    if (direct) {
+      debugInfo.decodedDirectly += 1;
+      return {
+        name: direct.name || meta.name || meta.id,
+        logo: direct.logo || meta.poster || "",
+        group: direct.group || cat.name || needle || "TV",
+        url: direct.url
+      };
+    }
+
     const streamUrl = `${baseUrl}/stream/${encodeURIComponent(cat.type)}/${encodeURIComponent(meta.id)}.json`;
     try {
       const streamData = await fetchJson(streamUrl);
@@ -391,7 +419,7 @@ app.get("/playlist.m3u8", async (req, res) => {
   try {
     const result = await scanAddon({ addonUrl, needle, onlyLive, includeDebug: true });
     console.log(
-      `[scan] addon=${baseFromManifest(addonUrl)} pages=${result.debug.pagesFetched} metas=${result.debug.totalMetasRead} matched=${result.debug.matchedCount} streams=${result.count} noUrl=${result.debug.skippedNoUrl} streamErr=${result.debug.streamErrors.length}`
+      `[scan] addon=${baseFromManifest(addonUrl)} pages=${result.debug.pagesFetched} metas=${result.debug.totalMetasRead} matched=${result.debug.matchedCount} decoded=${result.debug.decodedDirectly} streams=${result.count} noUrl=${result.debug.skippedNoUrl} streamErr=${result.debug.streamErrors.length}`
     );
 
     res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
