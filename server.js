@@ -2,9 +2,14 @@ const express = require("express");
 const app = express();
 const PORT = process.env.PORT || 3000;
 
+const DEFAULT_ADDON = (process.env.DEFAULT_ADDON || "").trim();
 const DEFAULT_NEEDLE = "IT|";
 const MAX_SKIP_PAGES = 40;
 const STREAM_CONCURRENCY = 2;
+const CACHE_TTL_MS = 60 * 60 * 1000; // 1 ora
+
+// Cache in memoria: chiave -> { updatedAt, expiresAt, channels, debug, promise }
+const cacheStore = new Map();
 
 function baseFromManifest(manifestUrl) {
   return String(manifestUrl || "")
@@ -15,6 +20,24 @@ function baseFromManifest(manifestUrl) {
 
 function escapeM3u(v) {
   return String(v || "").replace(/[\r\n]+/g, " ").replace(/"/g, "'");
+}
+
+function b64EncodeJson(obj) {
+  return Buffer.from(JSON.stringify(obj), "utf8")
+    .toString("base64")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+}
+
+function b64DecodeJson(str) {
+  try {
+    const norm = String(str || "").replace(/-/g, "+").replace(/_/g, "/");
+    const pad = norm + "=".repeat((4 - (norm.length % 4)) % 4);
+    return JSON.parse(Buffer.from(pad, "base64").toString("utf8"));
+  } catch {
+    return null;
+  }
 }
 
 async function fetchJson(url, timeoutMs = 12000) {
@@ -191,13 +214,13 @@ async function mapLimit(items, limit, worker) {
   return results;
 }
 
-async function scanAddon({ addonUrl, needle, onlyLive, includeDebug = false }) {
+async function scanAddonFresh({ addonUrl, needle, onlyLive }) {
   const baseUrl = baseFromManifest(new URL(addonUrl).toString());
   const manifest = await fetchJson(`${baseUrl}/manifest.json`);
   const allCatalogs = Array.isArray(manifest?.catalogs) ? manifest.catalogs : [];
   const catalogs = allCatalogs.filter((c) => isLiveCatalog(c, onlyLive));
 
-  const debugInfo = {
+  const debug = {
     baseUrl,
     manifestName: manifest?.name || "",
     totalCatalogs: allCatalogs.length,
@@ -215,8 +238,8 @@ async function scanAddon({ addonUrl, needle, onlyLive, includeDebug = false }) {
   const seenKeys = new Set();
 
   for (const cat of catalogs) {
-    const metas = await fetchAllCatalogMetas(baseUrl, cat, debugInfo);
-    debugInfo.totalMetasRead += metas.length;
+    const metas = await fetchAllCatalogMetas(baseUrl, cat, debug);
+    debug.totalMetasRead += metas.length;
 
     for (const meta of metas) {
       if (!meta?.id) continue;
@@ -230,13 +253,14 @@ async function scanAddon({ addonUrl, needle, onlyLive, includeDebug = false }) {
     }
   }
 
-  debugInfo.matchedCount = candidates.length;
+  debug.matchedCount = candidates.length;
 
   const entries = await mapLimit(candidates, STREAM_CONCURRENCY, async ({ cat, meta }) => {
     const direct = decodeChannelFromId(meta.id);
     if (direct) {
-      debugInfo.decodedDirectly += 1;
+      debug.decodedDirectly += 1;
       return {
+        id: `itlive:${b64EncodeJson({ name: direct.name || meta.name || meta.id, url: direct.url, logo: direct.logo || meta.poster || "", group: direct.group || cat.name || needle || "TV" })}`,
         name: direct.name || meta.name || meta.id,
         logo: direct.logo || meta.poster || "",
         group: direct.group || cat.name || needle || "TV",
@@ -249,22 +273,26 @@ async function scanAddon({ addonUrl, needle, onlyLive, includeDebug = false }) {
       const streamData = await fetchJson(streamUrl);
       const url = extractStreamUrl(streamData);
       if (!url) {
-        debugInfo.skippedNoUrl += 1;
+        debug.skippedNoUrl += 1;
         return null;
       }
 
       const matchedGenre = Array.isArray(meta?.genres)
         ? meta.genres.find((g) => String(g).toLowerCase().includes(needle.toLowerCase()))
         : null;
+      const name = meta.name || meta.id;
+      const logo = meta.poster || "";
+      const group = matchedGenre || cat.name || needle || "TV";
 
       return {
-        name: meta.name || meta.id,
-        logo: meta.poster || "",
-        group: matchedGenre || cat.name || needle || "TV",
+        id: `itlive:${b64EncodeJson({ name, url, logo, group })}`,
+        name,
+        logo,
+        group,
         url
       };
     } catch (err) {
-      debugInfo.streamErrors.push({
+      debug.streamErrors.push({
         id: meta.id,
         name: meta.name || "",
         error: err.message
@@ -273,22 +301,144 @@ async function scanAddon({ addonUrl, needle, onlyLive, includeDebug = false }) {
     }
   });
 
-  const validEntries = entries.filter(Boolean);
+  const channels = entries.filter(Boolean);
+  console.log(
+    `[cache-refresh] addon=${baseUrl} q="${needle}" pages=${debug.pagesFetched} matched=${debug.matchedCount} channels=${channels.length} errors=${debug.streamErrors.length}`
+  );
+  return { channels, debug };
+}
 
-  const lines = ["#EXTM3U"];
-  for (const e of validEntries) {
-    lines.push(
-      `#EXTINF:-1 tvg-name="${escapeM3u(e.name)}" tvg-logo="${escapeM3u(e.logo)}" group-title="${escapeM3u(e.group)}",${escapeM3u(e.name)}`
-    );
-    lines.push(e.url);
+function getCacheKey(addonUrl, needle, onlyLive) {
+  return `${baseFromManifest(addonUrl)}|${needle.toLowerCase()}|${onlyLive ? "1" : "0"}`;
+}
+
+async function getCachedAddon({ addonUrl, needle, onlyLive, forceRefresh = false }) {
+  const key = getCacheKey(addonUrl, needle, onlyLive);
+  const now = Date.now();
+  const entry = cacheStore.get(key);
+
+  if (!forceRefresh && entry && entry.channels && entry.expiresAt > now) {
+    return { ...entry, fromCache: true };
   }
 
+  // Se c'è già una cache scaduta, restituiscila subito e aggiorna in background (stale-while-revalidate)
+  if (!forceRefresh && entry && entry.channels) {
+    if (!entry.promise) {
+      entry.promise = scanAddonFresh({ addonUrl, needle, onlyLive })
+        .then((res) => {
+          const updated = {
+            updatedAt: Date.now(),
+            expiresAt: Date.now() + CACHE_TTL_MS,
+            channels: res.channels,
+            debug: res.debug,
+            promise: null
+          };
+          cacheStore.set(key, updated);
+        })
+        .catch((err) => {
+          console.error("[cache-bg-error]", err.message);
+          entry.promise = null;
+        });
+    }
+    return { ...entry, fromCache: true, stale: true };
+  }
+
+  if (entry?.promise) {
+    await entry.promise;
+    const after = cacheStore.get(key);
+    if (after?.channels) return { ...after, fromCache: true };
+  }
+
+  const promise = scanAddonFresh({ addonUrl, needle, onlyLive });
+  cacheStore.set(key, { ...(entry || {}), promise });
+
+  try {
+    const res = await promise;
+    const fresh = {
+      updatedAt: Date.now(),
+      expiresAt: Date.now() + CACHE_TTL_MS,
+      channels: res.channels,
+      debug: res.debug,
+      promise: null
+    };
+    cacheStore.set(key, fresh);
+    return { ...fresh, fromCache: false };
+  } catch (err) {
+    cacheStore.delete(key);
+    throw err;
+  }
+}
+
+// Refresh orario automatico su tutte le chiavi già in cache
+setInterval(() => {
+  for (const [key, entry] of cacheStore.entries()) {
+    if (!entry?.debug?.baseUrl || entry.promise) continue;
+    const [, needle, liveFlag] = key.split("|");
+    const addonUrl = `${entry.debug.baseUrl}/manifest.json`;
+    entry.promise = scanAddonFresh({
+      addonUrl,
+      needle: needle || DEFAULT_NEEDLE,
+      onlyLive: liveFlag !== "0"
+    })
+      .then((res) => {
+        cacheStore.set(key, {
+          updatedAt: Date.now(),
+          expiresAt: Date.now() + CACHE_TTL_MS,
+          channels: res.channels,
+          debug: res.debug,
+          promise: null
+        });
+      })
+      .catch((err) => {
+        console.error("[cron-refresh-error]", err.message);
+        entry.promise = null;
+      });
+  }
+}, CACHE_TTL_MS);
+
+function resolveAddonParams(req) {
+  const addonUrl = String(req.query.addon || DEFAULT_ADDON || "").trim();
+  const needle = String(req.query.q ?? DEFAULT_NEEDLE).trim();
+  const onlyLive = req.query.onlyLive !== "0";
+  return { addonUrl, needle, onlyLive };
+}
+
+function buildManifest(req, needle) {
+  const qParam = encodeURIComponent(needle || DEFAULT_NEEDLE);
+  const addonParam = req.query.addon ? `addon=${encodeURIComponent(req.query.addon)}&` : "";
+  const baseQuery = `?${addonParam}q=${qParam}`;
   return {
-    m3u8: lines.join("\n"),
-    count: validEntries.length,
-    debug: includeDebug ? debugInfo : undefined
+    id: "org.render.stremio.itlive",
+    version: "1.0.0",
+    name: `IT Live Bridge (${needle || "ALL"})`,
+    description: "Addon generato su Render con cache oraria e export M3U8.",
+    resources: ["catalog", "stream"],
+    types: ["tv"],
+    idPrefixes: ["itlive:"],
+    catalogs: [
+      {
+        type: "tv",
+        id: "cnc_it_live",
+        name: `Canali ${needle || "Live"}`,
+        extra: [
+          { name: "genre", isRequired: false },
+          { name: "search", isRequired: false },
+          { name: "skip", isRequired: false }
+        ]
+      }
+    ],
+    behaviorHints: {
+      configurable: true,
+      configurationRequired: !DEFAULT_ADDON && !req.query.addon,
+      configUrl: `${req.protocol}://${req.get("host")}/${baseQuery}`
+    }
   };
 }
+
+app.use((req, _res, next) => {
+  req.setTimeout(120000);
+  next();
+});
 
 app.get("/health", (_req, res) => res.status(200).send("ok"));
 
@@ -298,7 +448,7 @@ app.get("/", (_req, res) => {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Stremio Live → M3U8</title>
+  <title>Stremio IT Live Addon + M3U8</title>
   <style>
     :root { color-scheme: dark; }
     body {
@@ -307,7 +457,7 @@ app.get("/", (_req, res) => {
       display: grid; place-items: center; min-height: 100vh; margin: 0; padding: 1rem;
     }
     .card {
-      width: 100%; max-width: 580px; background: #171a21;
+      width: 100%; max-width: 640px; background: #171a21;
       border: 1px solid #262b36; border-radius: 14px; padding: 1.75rem;
       box-shadow: 0 12px 32px rgba(0,0,0,.35);
     }
@@ -327,34 +477,38 @@ app.get("/", (_req, res) => {
     button, a.btn {
       flex: 1; text-align: center; text-decoration: none;
       padding: .8rem 1rem; border: 0; border-radius: 8px;
-      background: #4f7cff; color: #fff; font-size: .98rem; font-weight: 600;
+      background: #4f7cff; color: #fff; font-size: .95rem; font-weight: 600;
       cursor: pointer;
     }
-    a.btn.secondary {
-      background: #252b38; color: #dbe1ec; flex: 0 0 auto;
+    a.btn.secondary { background: #252b38; color: #dbe1ec; flex: 0 0 auto; }
+    .out {
+      margin-top: 1.1rem; background: #0f1115; border: 1px solid #262b36;
+      border-radius: 10px; padding: .9rem; font-size: .86rem; word-break: break-all;
     }
-    button:disabled { opacity: .6; cursor: wait; }
-    #status { margin-top: .9rem; font-size: .88rem; color: #9aa3b2; min-height: 1.2em; }
+    .out a { color: #7aa2ff; }
+    #status { margin-top: .75rem; font-size: .86rem; color: #9aa3b2; }
   </style>
 </head>
 <body>
   <main class="card">
-    <h1>Stremio Live → M3U8</h1>
-    <p>Incolla il <code>manifest.json</code> dell'addon per scansionare tutte le pagine dei cataloghi e scaricare la playlist.</p>
+    <h1>Stremio IT Live Addon + M3U8</h1>
+    <p>Genera un addon Stremio con cache oraria (1h) e scarica la playlist <code>.m3u8</code> aggiornata.</p>
     <form id="f" action="/playlist.m3u8" method="get">
-      <label for="addon">URL manifest.json</label>
+      <label for="addon">URL manifest.json sorgente</label>
       <input id="addon" name="addon" type="url" required placeholder="https://esempio-addon.com/manifest.json" />
       <label for="q">Filtro (default: IT|)</label>
       <input id="q" name="q" type="text" value="IT|" />
       <label class="check">
         <input id="onlyLive" name="onlyLive" type="checkbox" value="1" checked />
-        Solo cataloghi live (disattiva se i canali sono sotto altri tipi)
+        Solo cataloghi live
       </label>
       <div class="row">
-        <button id="btn" type="submit">Cerca e scarica .m3u8</button>
-        <a id="dbg" class="btn secondary" href="#" target="_blank" rel="noopener">Debug JSON</a>
+        <button type="submit">Scarica .m3u8</button>
+        <a id="installBtn" class="btn secondary" href="#">Installa in Stremio</a>
+        <a id="dbgBtn" class="btn secondary" href="#" target="_blank" rel="noopener">Debug</a>
       </div>
     </form>
+    <div class="out" id="links">Compila l'URL del manifest per vedere il link Stremio e M3U8.</div>
     <div id="status"></div>
   </main>
   <script>
@@ -362,45 +516,153 @@ app.get("/", (_req, res) => {
     const addon = document.getElementById("addon");
     const q = document.getElementById("q");
     const onlyLive = document.getElementById("onlyLive");
-    const dbg = document.getElementById("dbg");
-    const btn = document.getElementById("btn");
+    const installBtn = document.getElementById("installBtn");
+    const dbgBtn = document.getElementById("dbgBtn");
+    const links = document.getElementById("links");
     const status = document.getElementById("status");
 
-    function updateDebugLink() {
+    function updateLinks() {
+      const a = addon.value.trim();
+      if (!a) return;
       const params = new URLSearchParams({
-        addon: addon.value.trim(),
+        addon: a,
         q: q.value.trim() || "IT|",
         onlyLive: onlyLive.checked ? "1" : "0"
       });
-      dbg.href = "/debug?" + params.toString();
-    }
-    addon.addEventListener("input", updateDebugLink);
-    q.addEventListener("input", updateDebugLink);
-    onlyLive.addEventListener("change", updateDebugLink);
+      const origin = window.location.origin;
+      const manifestHttp = origin + "/manifest.json?" + params.toString();
+      const stremioUrl = manifestHttp.replace(/^https?:\/\//i, "stremio://");
+      const m3uUrl = origin + "/playlist.m3u8?" + params.toString();
 
+      installBtn.href = stremioUrl;
+      dbgBtn.href = origin + "/debug?" + params.toString();
+      links.innerHTML =
+        '<div><b>Manifest Stremio:</b> <a href="' + manifestHttp + '" target="_blank">' + manifestHttp + '</a></div>' +
+        '<div style="margin-top:.4rem"><b>Playlist M3U8:</b> <a href="' + m3uUrl + '" target="_blank">' + m3uUrl + '</a></div>';
+    }
+
+    addon.addEventListener("input", updateLinks);
+    q.addEventListener("input", updateLinks);
+    onlyLive.addEventListener("change", updateLinks);
     f.addEventListener("submit", () => {
-      updateDebugLink();
-      btn.disabled = true;
-      status.textContent = "Scansione paginata in corso... il download partirà al termine.";
-      setTimeout(() => { btn.disabled = false; }, 25000);
+      updateLinks();
+      status.textContent = "Aggiornamento cache / generazione M3U8 in corso...";
     });
   </script>
 </body>
 </html>`);
 });
 
-app.get("/debug", async (req, res) => {
-  const addonUrl = req.query.addon;
-  if (!addonUrl) return res.status(400).json({ error: "Parametro ?addon= obbligatorio" });
+// --- Endpoint Addon Stremio ---
+app.get("/manifest.json", (req, res) => {
+  const { needle } = resolveAddonParams(req);
+  res.json(buildManifest(req, needle));
+});
 
-  const needle = String(req.query.q ?? DEFAULT_NEEDLE).trim();
-  const onlyLive = req.query.onlyLive !== "0";
+app.get("/catalog/tv/cnc_it_live.json", async (req, res) => {
+  const { addonUrl, needle, onlyLive } = resolveAddonParams(req);
+  if (!addonUrl) return res.json({ metas: [] });
 
   try {
-    const result = await scanAddon({ addonUrl, needle, onlyLive, includeDebug: true });
+    const cached = await getCachedAddon({ addonUrl, needle, onlyLive });
+    const groups = [...new Set(cached.channels.map((c) => c.group).filter(Boolean))].sort();
+    let list = cached.channels;
+
+    const extraPath = "";
+    const genre = req.query.genre;
+    const search = String(req.query.search || "").trim().toLowerCase();
+    const skip = Number(req.query.skip || 0) || 0;
+
+    if (genre) list = list.filter((c) => c.group === genre);
+    if (search) list = list.filter((c) => c.name.toLowerCase().includes(search));
+
+    const metas = list.slice(skip, skip + 200).map((c) => ({
+      id: c.id,
+      type: "tv",
+      name: c.name,
+      poster: c.logo || undefined,
+      posterShape: "landscape",
+      genres: c.group ? [c.group] : []
+    }));
+
+    res.json({ metas, genres: groups });
+  } catch (err) {
+    res.status(502).json({ metas: [], error: err.message });
+  }
+});
+
+// Supporto rotte Stremio con extra in path: /catalog/tv/cnc_it_live/genre=ITALY%20SPORT.json
+app.get("/catalog/tv/cnc_it_live/:extra.json", async (req, res) => {
+  const { addonUrl, needle, onlyLive } = resolveAddonParams(req);
+  if (!addonUrl) return res.json({ metas: [] });
+
+  try {
+    const cached = await getCachedAddon({ addonUrl, needle, onlyLive });
+    let list = cached.channels;
+    const extra = decodeURIComponent(req.params.extra || "");
+
+    const genreMatch = extra.match(/(?:^|&)genre=([^&]+)/);
+    const searchMatch = extra.match(/(?:^|&)search=([^&]+)/);
+    const skipMatch = extra.match(/(?:^|&)skip=(\d+)/);
+
+    if (genreMatch) {
+      const g = genreMatch[1];
+      list = list.filter((c) => c.group === g);
+    }
+    if (searchMatch) {
+      const s = searchMatch[1].toLowerCase();
+      list = list.filter((c) => c.name.toLowerCase().includes(s));
+    }
+    const skip = skipMatch ? Number(skipMatch[1]) : 0;
+
+    const metas = list.slice(skip, skip + 200).map((c) => ({
+      id: c.id,
+      type: "tv",
+      name: c.name,
+      poster: c.logo || undefined,
+      posterShape: "landscape",
+      genres: c.group ? [c.group] : []
+    }));
+
+    res.json({ metas });
+  } catch (err) {
+    res.status(502).json({ metas: [], error: err.message });
+  }
+});
+
+app.get("/stream/tv/:id.json", (req, res) => {
+  const id = decodeURIComponent(req.params.id || "");
+  if (!id.startsWith("itlive:")) return res.json({ streams: [] });
+  const payload = b64DecodeJson(id.slice(7));
+  if (!payload?.url) return res.json({ streams: [] });
+
+  res.json({
+    streams: [
+      {
+        name: "IT Live",
+        title: payload.name || "Stream",
+        url: payload.url,
+        behaviorHints: { notWebReady: true }
+      }
+    ]
+  });
+});
+
+// --- Debug & Export M3U8 ---
+app.get("/debug", async (req, res) => {
+  const { addonUrl, needle, onlyLive } = resolveAddonParams(req);
+  const refresh = req.query.refresh === "1";
+  if (!addonUrl) return res.status(400).json({ error: "Parametro ?addon= o DEFAULT_ADDON mancante" });
+
+  try {
+    const cached = await getCachedAddon({ addonUrl, needle, onlyLive, forceRefresh: refresh });
     return res.json({
-      count: result.count,
-      debug: result.debug
+      count: cached.channels.length,
+      fromCache: cached.fromCache,
+      stale: Boolean(cached.stale),
+      updatedAt: new Date(cached.updatedAt).toISOString(),
+      expiresAt: new Date(cached.expiresAt).toISOString(),
+      debug: cached.debug
     });
   } catch (err) {
     return res.status(502).json({ error: err.message });
@@ -408,23 +670,25 @@ app.get("/debug", async (req, res) => {
 });
 
 app.get("/playlist.m3u8", async (req, res) => {
-  const addonUrl = req.query.addon;
+  const { addonUrl, needle, onlyLive } = resolveAddonParams(req);
+  const refresh = req.query.refresh === "1";
   if (!addonUrl) {
-    return res.status(400).type("text/plain").send("Parametro ?addon= obbligatorio");
+    return res.status(400).type("text/plain").send("Parametro ?addon= o DEFAULT_ADDON mancante");
   }
 
-  const needle = String(req.query.q ?? DEFAULT_NEEDLE).trim();
-  const onlyLive = req.query.onlyLive !== "0";
-
   try {
-    const result = await scanAddon({ addonUrl, needle, onlyLive, includeDebug: true });
-    console.log(
-      `[scan] addon=${baseFromManifest(addonUrl)} pages=${result.debug.pagesFetched} metas=${result.debug.totalMetasRead} matched=${result.debug.matchedCount} decoded=${result.debug.decodedDirectly} streams=${result.count} noUrl=${result.debug.skippedNoUrl} streamErr=${result.debug.streamErrors.length}`
-    );
+    const cached = await getCachedAddon({ addonUrl, needle, onlyLive, forceRefresh: refresh });
+    const lines = ["#EXTM3U"];
+    for (const e of cached.channels) {
+      lines.push(
+        `#EXTINF:-1 tvg-name="${escapeM3u(e.name)}" tvg-logo="${escapeM3u(e.logo)}" group-title="${escapeM3u(e.group)}",${escapeM3u(e.name)}`
+      );
+      lines.push(e.url);
+    }
 
     res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
     res.setHeader("Content-Disposition", 'attachment; filename="canali_it.m3u8"');
-    return res.send(result.m3u8);
+    return res.send(lines.join("\n"));
   } catch (err) {
     return res.status(502).type("text/plain").send(`Errore: ${err.message}`);
   }
