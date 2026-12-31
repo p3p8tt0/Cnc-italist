@@ -1,18 +1,55 @@
 const express = require("express");
 const crypto = require("crypto");
 const http = require("http");
+const fs = require("fs");
+const path = require("path");
+
 const app = express();
 const PORT = process.env.PORT || 3000;
 
 const DEFAULT_ADDON = (process.env.DEFAULT_ADDON || "").trim();
 const DEFAULT_NEEDLE = "IT|";
-const STREAM_CONCURRENCY = 2;
+const STREAM_CONCURRENCY = 4;
 const CACHE_TTL_MS = 60 * 60 * 1000; // 1 ora
-const CONSECUTIVE_EMPTY_LIMIT = 3;
-const CONSECUTIVE_DUP_LIMIT = 3;
+const CONSECUTIVE_EMPTY_LIMIT = 4;
+const CONSECUTIVE_DUP_LIMIT = 4;
+const LOOKUP_FILE = path.join("/tmp", "itlive_lookup.json");
 
-const cacheStore = new Map(); // cacheKey -> { updatedAt, expiresAt, channels, lookup, debug, promise }
-const fallbackLookup = new Map(); // shortHash -> channel
+const cacheStore = new Map();
+const fallbackLookup = new Map();
+
+function loadPersistedLookup() {
+  try {
+    if (!fs.existsSync(LOOKUP_FILE)) return;
+    const raw = JSON.parse(fs.readFileSync(LOOKUP_FILE, "utf8"));
+    if (Array.isArray(raw)) {
+      for (const item of raw) {
+        if (item && item.hashKey && item.url) {
+          fallbackLookup.set(item.hashKey, item);
+        }
+      }
+      console.log(`[lookup-persist] loaded ${fallbackLookup.size} entries`);
+    }
+  } catch (err) {
+    console.error("[lookup-load-error]", err.message);
+  }
+}
+
+let persistTimer = null;
+function schedulePersistLookup() {
+  if (persistTimer) return;
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    try {
+      const list = [...fallbackLookup.values()].slice(-25000);
+      fs.writeFileSync(LOOKUP_FILE, JSON.stringify(list), "utf8");
+    } catch (err) {
+      console.error("[lookup-save-error]", err.message);
+    }
+  }, 1500);
+}
+
+loadPersistedLookup();
 
 function baseFromManifest(manifestUrl) {
   return String(manifestUrl || "")
@@ -82,7 +119,11 @@ function getGenreOptions(cat) {
 }
 
 function normalizePipe(v) {
-  return String(v || "").toLowerCase().replace(/\s*\|\s*/g, "|");
+  return String(v || "")
+    .toLowerCase()
+    .replace(/\s*\|\s*/g, "|")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 function matchesFilter(meta, cat, needle) {
@@ -99,7 +140,19 @@ function matchesFilter(meta, cat, needle) {
   ]
     .filter(Boolean)
     .map(normalizePipe);
-  return parts.some((s) => s.includes(q));
+  if (parts.some((s) => s.includes(q))) return true;
+
+  // Fallback per varianti italiane senza pipe esatta (es. "italia", "it ", "rai", "mediaset", "sky", "sport 24")
+  if (q === "it|" || q === "it") {
+    const text = parts.join(" ");
+    return (
+      text.includes("it|") ||
+      text.includes("italia") ||
+      text.includes("italy") ||
+      /\bit\b/.test(text)
+    );
+  }
+  return false;
 }
 
 function isLiveCatalog(cat, onlyLive) {
@@ -107,9 +160,11 @@ function isLiveCatalog(cat, onlyLive) {
   const t = String(cat?.type || "").toLowerCase();
   const id = String(cat?.id || "").toLowerCase();
   const name = String(cat?.name || "").toLowerCase();
-  if (["tv", "channel", "channels", "live", "iptv"].includes(t)) return true;
-  if (id.includes("tv") || id.includes("live") || id.includes("channel")) return true;
-  if (name.includes("tv") || name.includes("live") || name.includes("canali")) return true;
+  if (["tv", "channel", "channels", "live", "iptv", "series", "movie"].includes(t) && ["tv", "channel", "channels", "live", "iptv"].includes(t)) {
+    return true;
+  }
+  if (id.includes("tv") || id.includes("live") || id.includes("channel") || id.includes("sport")) return true;
+  if (name.includes("tv") || name.includes("live") || name.includes("canali") || name.includes("sport")) return true;
   return false;
 }
 
@@ -137,22 +192,28 @@ function decodeChannelFromId(metaId) {
   return null;
 }
 
-function extractStreamUrl(streamData) {
+function extractStreamUrls(streamData) {
   const streams = Array.isArray(streamData?.streams) ? streamData.streams : [];
-  const preferred = streams.find(
-    (s) => typeof s?.url === "string" && s.url.includes(".m3u8")
-  );
-  if (preferred) return preferred.url;
+  const out = [];
+  const seen = new Set();
 
-  const direct = streams.find(
-    (s) => typeof s?.url === "string" && /^https?:\/\//i.test(s.url)
-  );
-  if (direct) return direct.url;
-
-  const external = streams.find(
-    (s) => typeof s?.externalUrl === "string" && /^https?:\/\//i.test(s.externalUrl)
-  );
-  return external ? external.externalUrl : null;
+  for (const s of streams) {
+    const u =
+      typeof s?.url === "string" && /^https?:\/\//i.test(s.url)
+        ? s.url
+        : typeof s?.externalUrl === "string" && /^https?:\/\//i.test(s.externalUrl)
+        ? s.externalUrl
+        : null;
+    if (!u || seen.has(u)) continue;
+    seen.add(u);
+    out.push({
+      name: s?.name || "IT Live",
+      title: s?.title || s?.description || "Stream",
+      url: u,
+      behaviorHints: s?.behaviorHints
+    });
+  }
+  return out;
 }
 
 async function fetchPaginatedPath(baseUrl, pathPrefix, canSkip, step, debugInfo, label) {
@@ -219,6 +280,24 @@ async function fetchAllCatalogMetas(baseUrl, cat, needle, debugInfo) {
   const canSkip = supportsSkipExtra(cat);
   const step = getSkipStep(cat);
 
+  const byId = new Map();
+
+  const mergeMetas = (list, extraGenre = null) => {
+    for (const m of list) {
+      if (!m?.id) continue;
+      const gList = Array.isArray(m.genres) ? m.genres : [];
+      const mergedGenres = extraGenre ? [...new Set([...gList, extraGenre])] : [...new Set(gList)];
+      if (!byId.has(m.id)) {
+        byId.set(m.id, { ...m, genres: mergedGenres });
+      } else {
+        const existing = byId.get(m.id);
+        existing.genres = [...new Set([...(existing.genres || []), ...mergedGenres])];
+        if (!existing.poster && m.poster) existing.poster = m.poster;
+        if (!existing.name && m.name) existing.name = m.name;
+      }
+    }
+  };
+
   const rawMetas = await fetchPaginatedPath(
     baseUrl,
     basePath,
@@ -227,25 +306,10 @@ async function fetchAllCatalogMetas(baseUrl, cat, needle, debugInfo) {
     debugInfo,
     `${cat.type}/${cat.id}`
   );
+  mergeMetas(rawMetas);
 
-  // Deduplica prima del filtro mantenendo l'ordine di arrivo
-  const byId = new Map();
-  for (const m of rawMetas) {
-    if (!m?.id) continue;
-    if (!byId.has(m.id)) {
-      byId.set(m.id, m);
-    } else if (Array.isArray(m.genres) && m.genres.length) {
-      const existing = byId.get(m.id);
-      existing.genres = [...new Set([...(existing.genres || []), ...m.genres])];
-    }
-  }
-
-  const q = normalizePipe(needle);
-  const genreOptions = getGenreOptions(cat).filter((g) => {
-    const gl = normalizePipe(g);
-    return !q || gl.includes(q) || gl.includes("italy") || gl.startsWith("it");
-  });
-
+  // Scansiona TUTTE le opzioni genre dichiarate nel catalogo (non solo quelle con "it" nel nome, così non perdi sezioni Sport/Eventi)
+  const genreOptions = getGenreOptions(cat);
   for (const genre of genreOptions) {
     const genrePath = `${basePath}/genre=${encodeURIComponent(genre)}`;
     const genreMetas = await fetchPaginatedPath(
@@ -256,16 +320,7 @@ async function fetchAllCatalogMetas(baseUrl, cat, needle, debugInfo) {
       debugInfo,
       `${cat.type}/${cat.id} [genre=${genre}]`
     );
-    for (const m of genreMetas) {
-      if (!m?.id) continue;
-      if (!byId.has(m.id)) {
-        m.genres = [...new Set([...(Array.isArray(m.genres) ? m.genres : []), genre])];
-        byId.set(m.id, m);
-      } else {
-        const existing = byId.get(m.id);
-        existing.genres = [...new Set([...(existing.genres || []), ...(m.genres || []), genre])];
-      }
-    }
+    mergeMetas(genreMetas, genre);
   }
 
   return [...byId.values()];
@@ -330,7 +385,6 @@ async function scanAddonFresh({ addonUrl, needle, onlyLive, cacheKey }) {
     const metas = await fetchAllCatalogMetas(baseUrl, cat, needle, debug);
     debug.totalMetasRead += metas.length;
 
-    // Deduplica per cat.type:meta.id PRIMA del filtro
     for (const meta of metas) {
       if (!meta?.id) continue;
       const key = `${cat.type}:${meta.id}`;
@@ -353,7 +407,7 @@ async function scanAddonFresh({ addonUrl, needle, onlyLive, cacheKey }) {
     let name = meta.name || meta.id;
     let logo = meta.poster || "";
     let group = String(cat.name || needle || "TV").trim();
-    let url = null;
+    let streams = [];
 
     const direct = decodeChannelFromId(meta.id);
     if (direct) {
@@ -361,13 +415,13 @@ async function scanAddonFresh({ addonUrl, needle, onlyLive, cacheKey }) {
       name = direct.name || name;
       logo = direct.logo || logo;
       group = String(direct.group || group).trim();
-      url = direct.url;
+      streams = [{ name: "IT Live", title: name, url: direct.url }];
     } else {
       const streamUrl = `${baseUrl}/stream/${encodeURIComponent(cat.type)}/${encodeURIComponent(meta.id)}.json`;
       try {
         const streamData = await fetchJson(streamUrl);
-        url = extractStreamUrl(streamData);
-        if (!url) {
+        streams = extractStreamUrls(streamData);
+        if (!streams.length) {
           debug.skippedNoUrl += 1;
           return null;
         }
@@ -385,22 +439,35 @@ async function scanAddonFresh({ addonUrl, needle, onlyLive, cacheKey }) {
       }
     }
 
-    const hashKey = shortHash(`${cacheKey}|${cat.type}|${meta.id}|${url}`);
+    const primaryUrl = streams[0].url;
+    const hashKey = shortHash(`${baseUrl}|${cat.type}|${meta.id}|${primaryUrl}`);
     const record = {
       hashKey,
       id: `itlive:${hashKey}`,
       name,
       logo,
       group,
-      url
+      url: primaryUrl,
+      streams,
+      sourceAddonUrl: `${baseUrl}/manifest.json`,
+      sourceType: cat.type,
+      sourceMetaId: meta.id
     };
 
     localLookup.set(hashKey, record);
     fallbackLookup.set(hashKey, record);
+    schedulePersistLookup();
     return record;
   });
 
-  const channels = entries.filter(Boolean).sort(compareChannelsDeterministic);
+  // Deduplica finale per URL + nome normalizzato per evitare doppioni identici tra skip e genre
+  const finalByUrl = new Map();
+  for (const ch of entries.filter(Boolean)) {
+    const k = `${ch.url}|${normalizePipe(ch.name)}`;
+    if (!finalByUrl.has(k)) finalByUrl.set(k, ch);
+  }
+
+  const channels = [...finalByUrl.values()].sort(compareChannelsDeterministic);
 
   console.log(
     `[cache-refresh] key=${cacheKey} pages=${debug.pagesFetched} deduped=${debug.dedupedMetasCount} matched=${debug.matchedCount} channels=${channels.length} errors=${debug.streamErrors.length}`
@@ -508,8 +575,8 @@ function buildManifest(addonUrl, needle) {
     id,
     version: "1.0.0",
     name: `IT Live Bridge (${label})`,
-    description: "Addon Stremio con lookup isolato per cache, deduplica pre-filtro e ordinamento deterministico.",
-    resources: ["catalog", "stream"],
+    description: "Addon Stremio con meta + stream, lookup persistente e export M3U8.",
+    resources: ["catalog", "meta", "stream"],
     types: ["tv"],
     idPrefixes: ["itlive:"],
     catalogs: [
@@ -529,6 +596,18 @@ function buildManifest(addonUrl, needle) {
       configurationRequired: !DEFAULT_ADDON && !addonUrl
     }
   };
+}
+
+function findRecordByIdParam(rawParam) {
+  let raw = rawParam || "";
+  try { raw = decodeURIComponent(raw); } catch {}
+  raw = raw.replace(/\.json$/i, "");
+  const key = raw.startsWith("itlive:") ? raw.slice(7) : raw;
+
+  for (const entry of cacheStore.values()) {
+    if (entry?.lookup?.has(key)) return entry.lookup.get(key);
+  }
+  return fallbackLookup.get(key) || null;
 }
 
 app.get("/health", (_req, res) => res.status(200).send("ok"));
@@ -757,61 +836,58 @@ async function handleCatalog(req, res, extraRaw = "") {
 app.get("/catalog/tv/cnc_it_live.json", (req, res) => handleCatalog(req, res, ""));
 app.get("/catalog/tv/cnc_it_live/:extra.json", (req, res) => handleCatalog(req, res, req.params.extra || ""));
 
-app.get("/stream/tv/:id.json", async (req, res) => {
-  let raw = req.params.id || "";
-  try { raw = decodeURIComponent(raw); } catch {}
-  raw = raw.replace(/\.json$/i, "");
-
-  if (!raw.startsWith("itlive:")) {
-    const match = req.originalUrl.match(/\/stream\/tv\/(itlive[^/?]+)/i);
-    if (match) {
-      try { raw = decodeURIComponent(match[1]).replace(/\.json$/i, ""); } catch { raw = match[1]; }
-    }
-  }
-
-  const key = raw.startsWith("itlive:") ? raw.slice(7) : raw;
-  const { addonUrl, needle, onlyLive } = resolveAddonParams(req);
-
-  let record = null;
-  if (addonUrl) {
-    const cacheKey = getCacheKey(addonUrl, needle, onlyLive);
-    const entry = cacheStore.get(cacheKey);
-    if (entry?.lookup) record = entry.lookup.get(key) || null;
-  }
-
-  if (!record) {
-    for (const entry of cacheStore.values()) {
-      if (entry?.lookup?.has(key)) {
-        record = entry.lookup.get(key);
-        break;
-      }
-    }
-  }
-
-  if (!record) record = fallbackLookup.get(key) || null;
-
-  if (!record && DEFAULT_ADDON && cacheStore.size === 0) {
+app.get("/meta/tv/:id.json", async (req, res) => {
+  let record = findRecordByIdParam(req.params.id);
+  if (!record && DEFAULT_ADDON) {
     try {
-      const warmed = await getCachedAddon({
-        addonUrl: DEFAULT_ADDON,
-        needle: DEFAULT_NEEDLE,
-        onlyLive: true
-      });
-      record = warmed.lookup?.get(key) || fallbackLookup.get(key) || null;
+      await getCachedAddon({ addonUrl: DEFAULT_ADDON, needle: DEFAULT_NEEDLE, onlyLive: true });
+      record = findRecordByIdParam(req.params.id);
+    } catch {}
+  }
+  if (!record) return res.json({ meta: null });
+
+  return res.json({
+    meta: {
+      id: record.id,
+      type: "tv",
+      name: record.name,
+      poster: record.logo || undefined,
+      posterShape: "landscape",
+      genres: record.group ? [record.group] : []
+    }
+  });
+});
+
+app.get("/stream/tv/:id.json", async (req, res) => {
+  let record = findRecordByIdParam(req.params.id);
+  if (!record && DEFAULT_ADDON) {
+    try {
+      await getCachedAddon({ addonUrl: DEFAULT_ADDON, needle: DEFAULT_NEEDLE, onlyLive: true });
+      record = findRecordByIdParam(req.params.id);
     } catch {}
   }
 
-  if (!record?.url) return res.json({ streams: [] });
-
-  return res.json({
-    streams: [
-      {
-        name: "IT Live",
-        title: record.name || "Stream",
-        url: record.url
+  if (record?.sourceAddonUrl && record?.sourceMetaId) {
+    try {
+      const freshUrl = `${baseFromManifest(record.sourceAddonUrl)}/stream/${encodeURIComponent(record.sourceType)}/${encodeURIComponent(record.sourceMetaId)}.json`;
+      const freshData = await fetchJson(freshUrl);
+      const freshStreams = extractStreamUrls(freshData);
+      if (freshStreams.length) {
+        return res.json({ streams: freshStreams });
       }
-    ]
-  });
+    } catch {}
+  }
+
+  if (Array.isArray(record?.streams) && record.streams.length) {
+    return res.json({ streams: record.streams });
+  }
+  if (record?.url) {
+    return res.json({
+      streams: [{ name: "IT Live", title: record.name || "Stream", url: record.url }]
+    });
+  }
+
+  return res.json({ streams: [] });
 });
 
 app.get("/debug", async (req, res) => {
@@ -824,7 +900,7 @@ app.get("/debug", async (req, res) => {
     return res.json({
       cacheKey: cached.cacheKey,
       count: cached.channels.length,
-      lookupSize: cached.lookup ? cached.lookup.size : 0,
+      fallbackLookupSize: fallbackLookup.size,
       fromCache: cached.fromCache,
       stale: Boolean(cached.stale),
       updatedAt: new Date(cached.updatedAt).toISOString(),
